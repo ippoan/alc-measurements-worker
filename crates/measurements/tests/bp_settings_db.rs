@@ -803,3 +803,137 @@ async fn test_link_db_failure_is_a_500_with_a_fixed_log() {
         "{logs:?}"
     );
 }
+
+// ---- GET /me (LINE WORKS でログインした人に結び付いた社員。role は見ない) ----
+
+const ME: &str = "/api/bp-notify/me";
+
+/// LINE WORKS でログインしたユーザーを 1 人作る (superuser で)
+async fn lw_user(tenant: Uuid, lineworks_id: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    admin()
+        .await
+        .execute(
+            "INSERT INTO alc_api.users (id, tenant_id, email, name, role, lineworks_id) \
+             VALUES ($1, $2, $3, '架空の人', 'viewer', $4)",
+            &[&id, &tenant, &format!("{id}@example.test"), &lineworks_id],
+        )
+        .await
+        .unwrap();
+    id
+}
+
+/// そのユーザーとして打つ (role は viewer)
+async fn as_user(app: &App, user: Uuid, tenant: Uuid) -> Got {
+    let user = user.to_string();
+    let headers = [
+        ("X-User-ID", user.as_str()),
+        ("X-User-Email", "lw@example.test"),
+        ("X-User-Role", "viewer"),
+    ];
+    call_raw(app, "GET", ME, Some(tenant), &headers, Vec::new()).await
+}
+
+#[tokio::test]
+async fn test_me_returns_the_employee_tied_to_the_lineworks_login() {
+    let tenant = tenant().await;
+    let e = emp(tenant, "運行 管理").await;
+    admin()
+        .await
+        .execute(
+            "UPDATE alc_api.employees SET role = ARRAY['manager'] WHERE id = $1",
+            &[&e],
+        )
+        .await
+        .unwrap();
+    let lw = format!("lw-{}", Uuid::new_v4());
+    let app = app_with(&MockService::members(&members(&[]))).await;
+    let put = format!("{SETTINGS}/{e}");
+    let res = send(
+        &app,
+        "PUT",
+        &put,
+        tenant,
+        Some(json!({"lineworks_user_id": lw})),
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    let user = lw_user(tenant, &lw).await;
+
+    let res = as_user(&app, user, tenant).await;
+
+    assert_eq!(res.status, 200);
+    assert_eq!(
+        res.json(),
+        json!({"employee": {"id": e, "name": "運行 管理", "role": ["manager"]}})
+    );
+}
+
+#[tokio::test]
+async fn test_me_is_null_when_nothing_is_tied() {
+    let tenant = tenant().await;
+    let other = tenant_with_employee().await;
+    let app = app_with(&MockService::members(&members(&[]))).await;
+
+    // 結び付けの無い LINE WORKS のユーザー
+    let unlinked = lw_user(tenant, &format!("lw-{}", Uuid::new_v4())).await;
+    // users に居ない呼び手 (Google のログインなど)
+    let stranger = Uuid::new_v4();
+    // 結び付いた社員が削除済み
+    let lw = format!("lw-{}", Uuid::new_v4());
+    let gone = emp(tenant, "退職 済み").await;
+    let res = send(
+        &app,
+        "PUT",
+        &format!("{SETTINGS}/{gone}"),
+        tenant,
+        Some(json!({"lineworks_user_id": lw})),
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    admin()
+        .await
+        .execute(
+            "UPDATE alc_api.employees SET deleted_at = NOW() WHERE id = $1",
+            &[&gone],
+        )
+        .await
+        .unwrap();
+    let deleted = lw_user(tenant, &lw).await;
+
+    for user in [unlinked, stranger, deleted] {
+        let res = as_user(&app, user, tenant).await;
+        assert_eq!(res.status, 200);
+        assert_eq!(res.json(), json!({"employee": null}));
+    }
+    // 別のテナントを名乗っても、そのテナントのユーザーでなければ引けない
+    let res = as_user(&app, deleted, other).await;
+    assert_eq!(res.json(), json!({"employee": null}));
+}
+
+#[tokio::test]
+async fn test_me_without_a_caller_is_401() {
+    let tenant = tenant().await;
+    let app = app_with(&MockService::members(&members(&[]))).await;
+
+    let res = call_raw(&app, "GET", ME, Some(tenant), &[], Vec::new()).await;
+
+    assert_eq!(res.status, 401);
+    assert_eq!(res.json(), json!({"error": "unauthorized"}));
+}
+
+#[tokio::test]
+async fn test_me_db_failure_is_a_500_with_a_fixed_log() {
+    let tenant = tenant().await;
+    let app = build_lineworks(broken_client().await, None);
+
+    let res = as_user(&app, Uuid::new_v4(), tenant).await;
+
+    assert_eq!(res.status, 500);
+    let logs = app.logs();
+    assert_eq!(logs.len(), 1, "{logs:?}");
+    assert!(
+        logs[0].starts_with("measurements: bp settings me failed: db ("),
+        "{logs:?}"
+    );
+}
