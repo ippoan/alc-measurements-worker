@@ -3,7 +3,7 @@
 //!
 //! 通すのは管理者ログイン (`AuthUser` が入る) か運行管理者の鍵だけ (キオスクの鍵は 401)。判定した人
 //! (`judged_by_employee_id`) は同じテナントの在籍の運行管理者 (role に manager か admin。でなければ 403)。
-//! dev でない運行管理者の鍵が判定できるのは IT点呼 だけ。確認の方法 (`method`) は IT点呼 にだけ付く (`it` / `in_person`)。
+//! dev でない運行管理者の鍵が判定できるのは IT点呼 と遠隔点呼だけ (遠隔点呼は判定だけ。2026-12-02)。確認の方法 (`method`) は IT点呼 にだけ付く (`it` / `in_person`)。
 //!
 //! - **判定待ち (`judgment_pending`) のセッション**: 判定を書いて閉じ (OK も NG も `completed`。NG で中止にはしない =
 //!   ippoan/alc-app#315 のまま)、**そこで点呼の記録を書く** — `record_data` はセッションの JSON なので判定が hash に入る。
@@ -325,8 +325,10 @@ async fn judgment_handler(
                 let Some(cur) = fetch(tx, tenant_id, id).await? else {
                     return Ok(StatusCode::NOT_FOUND.into());
                 };
-                // dev でない運行管理者の鍵が判定できるのは IT点呼 の記録だけ (記録の列で決める)
-                if beyond_prod_manager(prod_manager, &cur) {
+                // dev でない運行管理者の鍵が判定できるのは IT点呼 と遠隔点呼の記録だけ (記録の列で決める)。
+                // 遠隔点呼は席の受け画面 (点呼受付) で通話して判定する。判定した人は通話前に指静脈で
+                // 確かめた運行管理者 (2026-12-02 ユーザー決定。取り消し・中断・再開は IT点呼 だけのまま)
+                if cur.tenko_method != REMOTE && beyond_prod_manager(prod_manager, &cur) {
                     return Ok(StatusCode::FORBIDDEN.into());
                 }
                 let method = body.method.as_deref();

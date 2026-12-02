@@ -1350,6 +1350,7 @@ async fn manager_judgment_rules() {
     let driver_only = manager(t, "driver").await;
     let auto = sess(t, emp, "pre_operation", "自動点呼", "completed", &[]).await;
     let it = sess(t, emp, "pre_operation", "IT点呼", "completed", &[]).await;
+    let remote = sess(t, emp, "pre_operation", "遠隔点呼", "judgment_pending", &[]).await;
     let key = [("X-Device-Role", "device-tenko-manager")];
     let dev_key = [
         ("X-Device-Role", "device-tenko-manager"),
@@ -1501,6 +1502,22 @@ async fn manager_judgment_rules() {
             again["manager_judgment_method"].clone()
         ),
         (json!("ng"), json!("in_person"))
+    );
+    // 遠隔点呼は dev でない運行管理者の鍵でも判定できる (席の点呼受付で通話して判定する)。確認の方法は付けない
+    let r = send_h(
+        &app,
+        "POST",
+        &u(remote),
+        t,
+        &key,
+        Some(body("ok", judge, None)),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let r = r.json();
+    assert_eq!(
+        (r["manager_judgment"].clone(), r["status"].clone()),
+        (json!("ok"), json!("completed"))
     );
     // dev の運行管理者の鍵は dev のセッションだけ見え、点呼の方法で絞らない
     let dev_auto = sess(
