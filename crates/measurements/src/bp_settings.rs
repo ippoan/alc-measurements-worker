@@ -7,9 +7,10 @@
 //! | `GET /api/bp-notify/settings` | `{employees:[{employee_id, name, code, role, lineworks_user_id, lineworks_name, email, notify_self, daily_report}]}`。削除済みでない全社員を社員コード順に、設定の行を LEFT JOIN (行が無ければ lineworks 系・email は null、notify_self / daily_report は true) |
 //! | `PUT /api/bp-notify/settings/{employee_id}` | 本文 (どれも省略可) `{lineworks_user_id, lineworks_name, email, notify_self, daily_report}` を upsert。省略 = そのまま・`null` = 空にする (真偽値の `null` は省略と同じ)。応答は更新後の 1 件 (GET の要素と同じ形)。他の社員が同じ lineworks_user_id → 409 `lineworks_user_taken`・社員が居ない (削除済みも) → 404 `employee_not_found`・email が不正 → 400 `invalid_email` |
 //! | `GET /api/bp-notify/lineworks-users` | `{users:[{user_id, name, email}]}`。alc-lineworks-worker のメンバー一覧。取れない → 502 (binding 無しは 503) `{error:"lineworks_unavailable", message}` |
+//! | `GET /api/bp-notify/me` | `{employee: {id, name, role} \| null}`。ログイン中のユーザー (`X-User-ID`) の LINE WORKS の id (`users.lineworks_id`) に結び付いた、削除済みでない社員。LINE WORKS でログインした運行管理者を alc-app が見分けるのに使う。**この口だけ role を見ない** (呼び手が居なければ 401 `unauthorized`) |
 //! | `POST /api/bp-notify/link-by-name` | 本文 `{dry_run}` (省略で true) → `{dry_run, candidates, skipped, linked}`。LINE WORKS のメンバー全体と、まだ lineworks_user_id が無い社員を、空白 (半角・全角) を除いた氏名で比べる ([`plan`]) |
 //!
-//! **4 口とも admin だけ** (`X-User-Role` が admin でなければ 403 `forbidden`。テナントは `X-Tenant-ID`)。
+//! **`me` 以外の 4 口は admin だけ** (`X-User-Role` が admin でなければ 403 `forbidden`。テナントは `X-Tenant-ID`)。
 //! ログは固定の語と DB の kind / status だけ (氏名・LINE WORKS の id・メールアドレスを出さない)。
 
 use std::collections::{HashMap, HashSet};
@@ -58,6 +59,13 @@ pub mod sql {
          LEFT JOIN bp_notify_settings s ON s.tenant_id = e.tenant_id AND s.employee_id = e.id \
          WHERE e.tenant_id = $1 AND e.deleted_at IS NULL AND ($2::uuid IS NULL OR e.id = $2) \
          ORDER BY e.code NULLS LAST, e.name, e.id";
+
+    /// ログイン中のユーザーに結び付いた社員。$1 = tenant_id、$2 = users.id。
+    /// users.lineworks_id と設定の lineworks_user_id を突き合わせる (どちらも LINE WORKS の userId)
+    pub const ME: &str = "SELECT e.id, e.name, e.role FROM users u \
+         JOIN bp_notify_settings s ON s.tenant_id = u.tenant_id AND s.lineworks_user_id = u.lineworks_id \
+         JOIN employees e ON e.tenant_id = s.tenant_id AND e.id = s.employee_id AND e.deleted_at IS NULL \
+         WHERE u.tenant_id = $1 AND u.id = $2";
 
     /// 設定の表で使われている LINE WORKS の user_id (削除済みの社員の行も含む。一意索引が見るのと同じ範囲)
     pub const TAKEN: &str = "SELECT lineworks_user_id FROM bp_notify_settings \
@@ -119,6 +127,16 @@ impl EmployeeSetting {
         }
     }
 }
+
+/// ログイン中のユーザーに結び付いた社員 (`GET /me` の `employee`)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LinkedEmployee {
+    pub id: Uuid,
+    pub name: String,
+    pub role: Vec<String>,
+}
+
+impl TxOutput for LinkedEmployee {}
 
 /// LINE WORKS のメンバー 1 人 (lineworks-worker の users の 1 行)
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -331,6 +349,38 @@ pub async fn list_settings(
     }
 }
 
+/// `GET /api/bp-notify/me`
+pub async fn me(
+    State(state): State<AppState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    auth_user: Option<Extension<AuthUser>>,
+) -> Response {
+    let Some(Extension(user)) = auth_user else {
+        return error(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    let user_id = user.user_id;
+    let mut pg = state.pg.lock().await;
+    let found = pg
+        .tenant_tx(tenant_id, move |tx| {
+            Box::pin(async move {
+                let row = tx
+                    .query_typed_opt(sql::ME, &[(&tenant_id, Type::UUID), (&user_id, Type::UUID)])
+                    .await?;
+                Ok(row.map(|r| LinkedEmployee {
+                    id: r.get(0),
+                    name: r.get(1),
+                    role: r.get(2),
+                }))
+            })
+        })
+        .await;
+    drop(pg);
+    match found {
+        Ok(employee) => Json(json!({ "employee": employee })).into_response(),
+        Err(e) => state.db_fail("bp settings me", &e).into_response(),
+    }
+}
+
 /// `PUT /api/bp-notify/settings/{employee_id}`
 pub async fn put_setting(
     State(state): State<AppState>,
@@ -497,6 +547,7 @@ pub fn router() -> Router<AppState> {
         .route("/bp-notify/settings/{employee_id}", put(put_setting))
         .route("/bp-notify/lineworks-users", get(lineworks_users))
         .route("/bp-notify/link-by-name", post(link_by_name))
+        .route("/bp-notify/me", get(me))
 }
 
 #[cfg(test)]
