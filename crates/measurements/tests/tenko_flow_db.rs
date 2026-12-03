@@ -2007,7 +2007,7 @@ async fn judgment_closes_pending_and_writes_record() {
     let u = |id: Uuid| format!("/api/tenko/sessions/{id}/judgment");
     let body = |j: &str, m: Option<&str>| json!({ "judgment": j, "judged_by_employee_id": judge, "reason": "通話で確認", "method": m, "alternative_measure": "交代" });
 
-    // 業務前の遠隔点呼: 指示の確認で判定待ち (記録はまだ)
+    // 業務前の遠隔点呼: 車両番号が無いと指示の確認を断る (記録事項 (3)。自動点呼と同じ)
     let pre = sess(
         t,
         emp,
@@ -2017,6 +2017,27 @@ async fn judgment_closes_pending_and_writes_record() {
         &[],
     )
     .await;
+    let no_vehicle = send(
+        &app,
+        "PUT",
+        &format!("/api/tenko/sessions/{pre}/instruction-confirm"),
+        t,
+        None,
+    )
+    .await;
+    assert_eq!(
+        (no_vehicle.status, no_vehicle.json()["error"].clone()),
+        (400, json!("vehicle_required"))
+    );
+    send(
+        &app,
+        "PUT",
+        &format!("/api/tenko/sessions/{pre}/vehicle"),
+        t,
+        Some(json!({ "vehicle_number": "品川 100 あ 12-34" })),
+    )
+    .await;
+    // 車両番号が入れば、指示の確認で判定待ち (記録はまだ)
     let c = send(
         &app,
         "PUT",

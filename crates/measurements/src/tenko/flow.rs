@@ -1436,10 +1436,9 @@ async fn instruction_handler(
                 if cur.status != "instruction_pending" {
                     return Ok(StatusCode::BAD_REQUEST.into());
                 }
-                // 業務前は車両番号が入るまで終えない (業務前 二十 ハ)。遠隔点呼は運行管理者が通話で確かめる
-                // (キオスクも車両番号の段を挟まない)
+                // 業務前は車両番号が入るまで終えない (業務前 二十 ハ)。遠隔点呼も同じ (記録事項 (3) の
+                // 事業用自動車を識別できる表示。キオスクは遠隔点呼でも車両番号の段を挟む。alc-app#778)
                 if cur.tenko_type == "pre_operation"
-                    && cur.tenko_method != REMOTE
                     && clean(cur.vehicle_number.as_deref()).is_none()
                 {
                     return Ok(Flow::Api(bad_request(
