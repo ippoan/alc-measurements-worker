@@ -116,6 +116,8 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
   `measurement_recording_failed` を残して 500 `record_failed`)。判定は記録が書けなければ判定ごと 500。例外はアルコール検知 (測定の保存の中):
   測定と中止は残し、機器故障だけ足す (`record_or_log`)。
 - 業務前の指示の確認 (完了・判定待ち) は車両番号が無ければ 400 `vehicle_required` (遠隔点呼も同じ。業務前 二十 ハ・遠隔点呼の記録事項 (3))。
+- 業務前の `PUT …/medical` は体温が無ければ 400 `temperature_required` で断る (段も測定も変えない。有効時間の確認より前。体温は毎回測る。
+  要件 18。Refs ippoan/alc-app#724)。録画 (`video_url`) は完了の口で見ない (端末に残り、後から届けばよい)。
 - `self-resume` は本文の `identity` (`employee_id` と `method` = `vein` / `face`) が要り、無ければ 400 `identity_required`、点呼の乗務員と
   違えば 403 `identity_mismatch` (業務前 十三)。方法は `resume_identity_method` (alc-migrations 209) に残す。
 - アルコールの段は測定の保存 (`PUT /measurements/{id}` の `tenko_session_id`) で**測定の行の値から**進める。アルコールの結果を本文で受ける
