@@ -242,14 +242,28 @@ pub struct SessionFilter {
     pub judgment_pending: Option<bool>,
     pub date_from: Option<DateTime<Utc>>,
     pub date_to: Option<DateTime<Utc>>,
+    /// 測定の端末 (`measurements.device_id`) で絞る
+    pub device_id: Option<String>,
+    /// 営業所に所属する端末 (`tenko_office_devices`) の測定で絞る (1 台が複数の営業所に所属できる)
+    pub office_id: Option<Uuid>,
     pub page: Option<i64>,
     pub per_page: Option<i64>,
 }
 
+/// 一覧の 1 件: セッションと、その測定の端末 (`measurements.device_id`。測定が無い・端末が無ければ null)
+#[derive(Debug, Serialize)]
+pub struct ListedSession {
+    #[serde(flatten)]
+    pub session: TenkoSession,
+    pub device_id: Option<String>,
+}
+
+impl TxOutput for ListedSession {}
+
 /// rust の `TenkoSessionsResponse`
 #[derive(Debug, Serialize)]
 pub struct SessionsResponse {
-    pub sessions: Vec<TenkoSession>,
+    pub sessions: Vec<ListedSession>,
     pub total: i64,
     pub page: i64,
     pub per_page: i64,
@@ -272,7 +286,9 @@ pub mod sql {
     pub const GET_FOR_UPDATE: &str = concatcp!(GET, " FOR UPDATE OF s");
 
     /// 一覧の絞り込み。$1 tenant_id / $2 employee_id / $3 status / $4 tenko_type / $5 tenko_method /
-    /// $6 judgment_pending (true のときだけ未判定に絞る) / $7 date_from / $8 date_to。セッションの別名は `s`
+    /// $6 judgment_pending (true のときだけ未判定に絞る) / $7 date_from / $8 date_to / $9 device_id /
+    /// $10 office_id (その営業所に所属する端末の測定。1 台が複数の営業所に所属できるので IN で見る)。
+    /// セッションの別名は `s`、測定は [`MEASUREMENT_JOIN`] の `m`
     pub const WHERE: &str = "s.tenant_id = $1 \
          AND ($2::uuid IS NULL OR s.employee_id = $2) \
          AND ($3::text IS NULL OR s.status = $3) \
@@ -280,23 +296,31 @@ pub mod sql {
          AND ($5::text IS NULL OR s.tenko_method = $5) \
          AND ($6::bool IS NOT TRUE OR s.manager_judgment IS NULL) \
          AND ($7::timestamptz IS NULL OR s.started_at >= $7) \
-         AND ($8::timestamptz IS NULL OR s.started_at <= $8)";
+         AND ($8::timestamptz IS NULL OR s.started_at <= $8) \
+         AND ($9::text IS NULL OR m.device_id = $9) \
+         AND ($10::uuid IS NULL OR m.device_id IN (SELECT d.device_id FROM alc_api.tenko_office_devices d \
+             WHERE d.tenant_id = s.tenant_id AND d.office_id = $10))";
 
     pub const COUNT: &str = concatcp!(
-        "SELECT COUNT(*) FROM alc_api.tenko_sessions s WHERE ",
+        "SELECT COUNT(*) FROM alc_api.tenko_sessions s",
+        MEASUREMENT_JOIN,
+        " WHERE ",
         WHERE
     );
 
-    /// $9 件数 / $10 飛ばす件数
+    /// $11 件数 / $12 飛ばす件数。最後の列は測定の端末 ([`LIST_DEVICE_COL`])
     pub const LIST: &str = concatcp!(
         "SELECT ",
         SESSION_COLUMNS,
-        " FROM alc_api.tenko_sessions s",
+        ", m.device_id FROM alc_api.tenko_sessions s",
         MEASUREMENT_JOIN,
         " WHERE ",
         WHERE,
-        " ORDER BY s.created_at DESC LIMIT $9 OFFSET $10"
+        " ORDER BY s.created_at DESC LIMIT $11 OFFSET $12"
     );
+
+    /// [`LIST`] の端末の列の位置 ([`SESSION_COLUMNS`] の直後)
+    pub const LIST_DEVICE_COL: usize = 58;
 
     /// 未消費の予定。$1 id / $2 tenant_id → employee_id, tenko_type, responsible_manager_name, vehicle_number
     pub const SCHEDULE_UNCONSUMED: &str =
@@ -1002,12 +1026,12 @@ pub async fn list(
     f: SessionFilter,
     limit: i64,
     offset: i64,
-) -> Result<(i64, Vec<TenkoSession>), Error> {
+) -> Result<(i64, Vec<ListedSession>), Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             set_device_dev(tx, dev).await?;
             let pending = f.judgment_pending;
-            let args: [Arg; 8] = [
+            let args: [Arg; 10] = [
                 (&tenant_id, Type::UUID),
                 (&f.employee_id, Type::UUID),
                 (&f.status, Type::TEXT),
@@ -1016,13 +1040,22 @@ pub async fn list(
                 (&pending, Type::BOOL),
                 (&f.date_from, Type::TIMESTAMPTZ),
                 (&f.date_to, Type::TIMESTAMPTZ),
+                (&f.device_id, Type::TEXT),
+                (&f.office_id, Type::UUID),
             ];
             let total: i64 = tx.query_typed_one(sql::COUNT, &args).await?.get(0);
             let mut list_args: Vec<Arg> = args.to_vec();
             list_args.push((&limit, Type::INT8));
             list_args.push((&offset, Type::INT8));
             let rows = tx.query_typed(sql::LIST, &list_args).await?;
-            Ok((total, rows.iter().map(TenkoSession::from_row).collect()))
+            let sessions = rows
+                .iter()
+                .map(|r| ListedSession {
+                    session: TenkoSession::from_row(r),
+                    device_id: r.get(sql::LIST_DEVICE_COL),
+                })
+                .collect();
+            Ok((total, sessions))
         })
     })
     .await

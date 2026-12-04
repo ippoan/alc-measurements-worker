@@ -110,6 +110,7 @@ async fn sess(
             "medical_measured_at",
             "bp_measured_at",
             "result",
+            "device_id",
         ]
         .contains(c)
     });
@@ -1738,6 +1739,134 @@ async fn list_filters_and_paging() {
             .status,
         401
     );
+    list_filters_by_office_and_device().await;
+}
+
+/// 一覧の営業所・端末の絞り込みと応答の `device_id`。1 台の端末が 2 つの営業所に所属しても、どちらの営業所でも出る
+/// ([`list_filters_and_paging`] から呼ぶ。CI の本数は変えない)
+async fn list_filters_by_office_and_device() {
+    let app = app().await;
+    let t = tenant().await;
+    let other = tenant().await;
+    let emp = employee(t, "営業所 一郎").await;
+    let a = sess(
+        t,
+        emp,
+        "pre_operation",
+        "自動点呼",
+        "completed",
+        &[
+            ("device_id", "'kiosk-shared'"),
+            ("created_at", "'2026-10-01T00:00:00Z'"),
+        ],
+    )
+    .await;
+    let b = sess(
+        t,
+        emp,
+        "pre_operation",
+        "自動点呼",
+        "completed",
+        &[
+            ("device_id", "'kiosk-solo'"),
+            ("created_at", "'2026-10-02T00:00:00Z'"),
+        ],
+    )
+    .await;
+    // 測定の無いセッション (端末は null)
+    let c = sess(
+        t,
+        emp,
+        "pre_operation",
+        "遠隔点呼",
+        "interrupted",
+        &[("created_at", "'2026-10-03T00:00:00Z'")],
+    )
+    .await;
+    let db = admin().await;
+    let office = |tenant: Uuid, name: &'static str| {
+        let db = &db;
+        async move {
+            db.query_one(
+                "INSERT INTO alc_api.tenko_offices (tenant_id, name) VALUES ($1, $2) RETURNING id",
+                &[&tenant, &name],
+            )
+            .await
+            .unwrap()
+            .get::<_, Uuid>(0)
+        }
+    };
+    let attach = |tenant: Uuid, device: &'static str, office: Uuid| {
+        let db = &db;
+        async move {
+            db.execute(
+                "INSERT INTO alc_api.tenko_office_devices (tenant_id, device_id, office_id) VALUES ($1, $2, $3)",
+                &[&tenant, &device, &office],
+            )
+            .await
+            .unwrap();
+        }
+    };
+    let hq1 = office(t, "本社営業所 1").await;
+    let hq2 = office(t, "本社営業所 2").await;
+    let branch = office(t, "支店").await;
+    let empty = office(t, "端末なし").await;
+    attach(t, "kiosk-shared", hq1).await;
+    attach(t, "kiosk-shared", hq2).await;
+    attach(t, "kiosk-solo", branch).await;
+    // 他社の営業所に同じ名前の端末が在っても混ざらない
+    let other_office = office(other, "他社").await;
+    attach(other, "kiosk-solo", other_office).await;
+
+    let ids = |v: &Value| -> Vec<String> {
+        v["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let all = send(&app, "GET", "/api/tenko/sessions", t, None)
+        .await
+        .json();
+    assert_eq!(
+        (ids(&all), all["total"].clone()),
+        (vec![c.to_string(), b.to_string(), a.to_string()], json!(3))
+    );
+    let devices: Vec<Value> = all["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["device_id"].clone())
+        .collect();
+    assert_eq!(
+        devices,
+        vec![Value::Null, json!("kiosk-solo"), json!("kiosk-shared")]
+    );
+    // 一覧の要素はセッションの欄を平らに持つ
+    assert_eq!(all["sessions"][2]["tenko_method"], "自動点呼");
+    for (q, want) in [
+        (format!("office_id={hq1}"), vec![a]),
+        (format!("office_id={hq2}"), vec![a]),
+        (format!("office_id={branch}"), vec![b]),
+        (format!("office_id={empty}"), vec![]),
+        (format!("office_id={other_office}"), vec![]),
+        ("device_id=kiosk-solo".to_owned(), vec![b]),
+        ("device_id=kiosk-shared".to_owned(), vec![a]),
+        (format!("device_id=kiosk-solo&office_id={hq1}"), vec![]),
+    ] {
+        let got = send(&app, "GET", &format!("/api/tenko/sessions?{q}"), t, None)
+            .await
+            .json();
+        assert_eq!(
+            (ids(&got), got["total"].clone()),
+            (
+                want.iter().map(Uuid::to_string).collect::<Vec<_>>(),
+                json!(want.len())
+            ),
+            "{q}"
+        );
+    }
 }
 
 /// 記録が書けなければ点呼を閉じない (段の更新ごと戻して 500 `record_failed`)。機器故障 `measurement_recording_failed` を残す。
