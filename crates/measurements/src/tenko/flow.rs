@@ -1257,6 +1257,14 @@ async fn medical_handler(
                         ),
                     )));
                 }
+                // 体温は毎回測る (業務前 七。オーナー決定 2026-12-04)。無ければ段を進めず、測定にも書かない
+                // (体温が無いと安全判定が体温を飛ばして pass になり得る。要件 18。Refs ippoan/alc-app#724)
+                if body.temperature.is_none() {
+                    return Ok(Flow::Api(bad_request(
+                        "temperature_required",
+                        "体温を測ってから次へ進んでください",
+                    )));
+                }
                 // 測定から有効時間 (社員の基準値。体温は無ければ 30 分) を過ぎた値は受けない (業務前 八)
                 let v = validity(tx, tenant_id, cur.employee_id).await?;
                 let minutes = v.temperature_minutes;
