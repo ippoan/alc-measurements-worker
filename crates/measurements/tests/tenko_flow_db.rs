@@ -343,6 +343,35 @@ async fn pre_operation_auto_flow_writes_record() {
     assert_eq!(again.status, 404);
 
     let uri = |step: &str| format!("/api/tenko/sessions/{id}/{step}");
+    // 体温は毎回測る: 体温の無い送信は段を進めず、測定にも書かない (要件 18。Refs ippoan/alc-app#724)
+    let no_temp = send(
+        &app,
+        "PUT",
+        &uri("medical"),
+        t,
+        Some(json!({ "systolic": 125, "diastolic": 82, "pulse": 70 })),
+    )
+    .await;
+    assert_eq!(
+        (no_temp.status, no_temp.json()["error"].clone()),
+        (400, json!("temperature_required"))
+    );
+    let untouched = admin()
+        .await
+        .query_one(
+            "SELECT s.status, m.systolic FROM alc_api.tenko_sessions s \
+             JOIN alc_api.measurements m ON m.id = s.measurement_id WHERE s.id = $1::text::uuid",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            untouched.get::<_, String>(0),
+            untouched.get::<_, Option<i32>>(1)
+        ),
+        ("medical_pending".to_owned(), None)
+    );
     let med = send(
         &app,
         "PUT",
@@ -492,9 +521,15 @@ async fn post_operation_report_and_webhook() {
     let uri = |step: &str| format!("/api/tenko/sessions/{id}/{step}");
     // 業務後は医療・自己申告・日常点検を受けない
     assert_eq!(
-        send(&app, "PUT", &uri("medical"), t, Some(json!({})))
-            .await
-            .json()["error"],
+        send(
+            &app,
+            "PUT",
+            &uri("medical"),
+            t,
+            Some(json!({ "temperature": 36.5 }))
+        )
+        .await
+        .json()["error"],
         "invalid_tenko_type"
     );
     assert_eq!(
@@ -1931,7 +1966,7 @@ async fn db_failures_are_500() {
     .await;
     assert_eq!(j.status, 500);
     for (uri, body) in [
-        (s("medical"), json!({})),
+        (s("medical"), json!({ "temperature": 36.5 })),
         (
             s("self-resume"),
             json!({ "reason": "x", "identity": { "employee_id": id, "method": "vein" } }),
