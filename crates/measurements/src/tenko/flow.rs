@@ -93,6 +93,10 @@ pub struct StartSession {
     /// 開始の前に行った本人確認の方法 (`vein` / `face`。それ以外・無しは NULL で記録する)
     #[serde(default)]
     pub identity_method: Option<String>,
+    /// 予定なしで始める点呼の方法。**開発用の端末だけ** `自動点呼` を受け、その場で開発用の予定を作って
+    /// 自動点呼として始める ([`dev_auto_schedule`])。本番の端末からは無視する (予定なしは遠隔点呼のまま)
+    #[serde(default)]
+    pub tenko_method: Option<String>,
 }
 
 /// rust の `SubmitMedicalData` (`device_id` は rust でも読むだけで使わない)
@@ -326,6 +330,14 @@ pub mod sql {
     pub const SCHEDULE_UNCONSUMED: &str =
         "SELECT employee_id, tenko_type, responsible_manager_name, vehicle_number \
          FROM alc_api.tenko_schedules WHERE id = $1 AND tenant_id = $2 AND consumed = FALSE";
+
+    /// 開発用の端末が予定なしで自動点呼を始めるときの予定 ([`super::dev_auto_schedule`])。
+    /// `is_dev` は接続の `app.device_dev` から既定値で付く (本番の画面には出ない)。
+    /// $1 tenant_id / $2 employee_id / $3 tenko_type → id
+    pub const CREATE_DEV_SCHEDULE: &str = "INSERT INTO alc_api.tenko_schedules \
+         (tenant_id, employee_id, tenko_type, responsible_manager_name, scheduled_at, instruction) \
+         VALUES ($1, $2, $3, '開発用', NOW(), \
+         CASE WHEN $3 = 'pre_operation' THEN '開発用の点呼 (予定なしで開始)' END) RETURNING id";
 
     /// 予定の消費。$1 id / $2 tenant_id
     pub const CONSUME_SCHEDULE: &str =
@@ -747,6 +759,12 @@ pub fn is_terminal(status: &str) -> bool {
 }
 
 /// 血圧の記録が足りず、予定から始めた自動点呼が対面点呼 (`通常点呼`) へ切り替わったセッションか。
+/// 予定なしの開始で、その場で開発用の予定を作って自動点呼にするか。開発用の端末の要求が `自動点呼` を名乗ったときだけ。
+/// 本番の端末の要求は名乗っても無視する (予定なしは遠隔点呼のまま)
+pub fn dev_auto_schedule(dev_request: bool, tenko_method: Option<&str>) -> bool {
+    dev_request && tenko_method == Some(AUTO)
+}
+
 /// 測定から作る通常点呼 ([`super::normal`]) は予定を指さない (`schedule_id` が NULL) ので、予定が付いた `通常点呼` で区別できる。
 /// 乗務員の側が終わったら判定待ちになり、運行管理者が対面で確認して判定する
 pub fn is_in_person_switched(tenko_method: &str, schedule_id: Option<Uuid>) -> bool {
@@ -1108,7 +1126,29 @@ async fn start_handler(
                 // 予定あり (自動点呼) / なし (遠隔点呼)
                 // 血圧の記録が足りず遠隔点呼へ切り替えた理由 (切り替えないときは None)
                 let mut switch_reason: Option<String> = None;
-                let (tenko_type, method, manager, vehicle) = match body.schedule_id {
+                // 開発用の端末が予定なしで自動点呼を始めるなら、その場で開発用の予定を作って以下は予定ありと同じに通す
+                let schedule_id = match body.schedule_id {
+                    None if dev_auto_schedule(dev_request, body.tenko_method.as_deref()) => {
+                        let tt = body
+                            .tenko_type
+                            .clone()
+                            .unwrap_or_else(|| "pre_operation".to_owned());
+                        let id: Uuid = tx
+                            .query_typed_one(
+                                sql::CREATE_DEV_SCHEDULE,
+                                &[
+                                    (&tenant_id, Type::UUID),
+                                    (&body.employee_id, Type::UUID),
+                                    (&tt, Type::TEXT),
+                                ],
+                            )
+                            .await?
+                            .get(0);
+                        Some(id)
+                    }
+                    other => other,
+                };
+                let (tenko_type, method, manager, vehicle) = match schedule_id {
                     Some(sid) => {
                         let row = tx
                             .query_typed_opt(
@@ -1189,7 +1229,7 @@ async fn start_handler(
                     &[
                         (&tenant_id, Type::UUID),
                         (&body.employee_id, Type::UUID),
-                        (&body.schedule_id, Type::UUID),
+                        (&schedule_id, Type::UUID),
                         (&tenko_type, Type::TEXT),
                         (&method, Type::TEXT),
                         (&status, Type::TEXT),
@@ -1214,7 +1254,7 @@ async fn start_handler(
                     &body.identity_face_photo_url,
                 )
                 .await?;
-                if let Some(sid) = body.schedule_id {
+                if let Some(sid) = schedule_id {
                     tx.execute_typed(
                         sql::SET_CONSUMED_BY,
                         &[
@@ -2313,6 +2353,14 @@ mod tests {
         let decl = json!({ "illness": true, "fatigue": true, "sleep_deprivation": true, "declared_at": "2026-01-01T00:00:00Z" });
         check_self_declaration(&Some(decl), &mut f);
         assert_eq!(f, vec!["illness", "fatigue", "sleep_deprivation"]);
+    }
+
+    #[test]
+    fn dev_auto_schedule_only_for_dev_device_naming_auto() {
+        assert!(dev_auto_schedule(true, Some(AUTO)));
+        assert!(!dev_auto_schedule(false, Some(AUTO)));
+        assert!(!dev_auto_schedule(true, Some(REMOTE)));
+        assert!(!dev_auto_schedule(true, None));
     }
 
     #[test]

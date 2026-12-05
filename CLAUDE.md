@@ -47,6 +47,10 @@ DB テストは使い捨ての postgres:17 へ。URL が無ければ失敗 (skip
   `X-Device-Id` (auth-worker が検証済みの端末 token の sub から付ける。本文からは読まない) を入れる。無ければ NULL、1〜64 字の `[A-Za-z0-9:_-]`
   でなければ NULL にして**測定は作る** (422 にしない。ログ 1 行。alc-vein-worker の `registered_device_id` と同じ規則。`measurements::device_id_from`)。`PUT` は触らない。応答の `device_id` に出る。
 
+- rust に無い開発用の端末の開始: `POST /api/tenko/sessions/start` が予定なし (`schedule_id` 無し) で本文に `tenko_method: "自動点呼"` を持ち、
+  要求が開発用の端末 (`X-Device-Dev: 1`) なら、その場で開発用の予定 (`is_dev`、運行管理者 `開発用`、業務前の指示 `開発用の点呼 (予定なしで開始)`) を
+  作って消費し、予定ありと同じ自動点呼で始める (`tenko::flow::dev_auto_schedule`)。本番の端末が名乗っても無視する (予定なしは遠隔点呼のまま)
+
 - 点呼の一覧 `GET /api/tenko/sessions` に rust に無い絞り込み `device_id` (測定の端末)・`office_id` (`tenko_office_devices` でその営業所に
   所属する端末の測定。1 台が複数の営業所に所属できるので IN で見る) と、各要素に `device_id` (測定の端末、無ければ null) を足した
   (`tenko::flow::ListedSession`。1 件取得・各段の応答の `TenkoSession` には足さない。Refs ippoan/alc-app#793)。
