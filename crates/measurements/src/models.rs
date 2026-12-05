@@ -41,6 +41,8 @@ pub struct Measurement {
     pub bp_excluded_at: Option<DateTime<Utc>>,
     pub bp_excluded_reason: Option<String>,
     pub bp_excluded_by_name: Option<String>,
+    /// 体温・血圧の段をスキップした (通常点呼の「スキップ」。alc-migrations 229)。NULL はスキップしていない
+    pub medical_skipped: Option<bool>,
 }
 
 impl TxOutput for Measurement {}
@@ -50,10 +52,10 @@ impl TxOutput for Measurement {}
 pub const MEASUREMENT_COLUMNS: &str = "id, tenant_id, employee_id, alcohol_level, result, device_use_count, \
      face_photo_url, video_url, measured_at, created_at, updated_at, status, \
      temperature, systolic, diastolic, pulse, medical_measured_at, face_verified, medical_manual_input, \
-     device_id, bp_excluded_at, bp_excluded_reason, bp_excluded_by_name";
+     device_id, bp_excluded_at, bp_excluded_reason, bp_excluded_by_name, medical_skipped";
 
 /// [`MEASUREMENT_COLUMNS`] の列の数 (= その後ろに足した列の位置)
-pub const MEASUREMENT_COLUMN_COUNT: usize = 23;
+pub const MEASUREMENT_COLUMN_COUNT: usize = 24;
 
 impl Measurement {
     /// [`MEASUREMENT_COLUMNS`] の順で並んだ行から読む
@@ -82,6 +84,7 @@ impl Measurement {
             bp_excluded_at: r.get(20),
             bp_excluded_reason: r.get(21),
             bp_excluded_by_name: r.get(22),
+            medical_skipped: r.get(23),
         }
     }
 }
@@ -181,6 +184,8 @@ pub struct UpdateMeasurement {
     pub medical_measured_at: Option<DateTime<Utc>>,
     pub face_verified: Option<bool>,
     pub medical_manual_input: Option<bool>,
+    /// 体温・血圧の段をスキップした (alc-migrations 229)。送らなければ今の値のまま
+    pub medical_skipped: Option<bool>,
 }
 
 /// `PUT /api/measurements/{id}` の応答 (rust の `UpdatedMeasurement`)。[`Measurement`] の欄がそのまま並び、
