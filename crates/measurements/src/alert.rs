@@ -24,8 +24,9 @@
 //! # テスト送信 (`POST /api/measurements/alert-test`)
 //!
 //! 測定を起こさずに、同じ宛先へ確認用の 1 通ずつを送る ([`alert_test`])。宛先の引き ([`recipients`])・送信のループ
-//! ([`deliver`]) は検知と同じものを使う。**この口だけ admin を見る** (`X-User-Role` から復元した `AuthUser`。
-//! それ以外は 403)。送り手が無い → 503、宛先が 0 → 409、送った → 200 `{"sent", "failed"}` (宛先ごとの成否・アドレスは返さない)。
+//! ([`deliver`]) は検知と同じものを使う。**この口だけ呼び手を見る**: admin (`X-User-Role` から復元した `AuthUser`) か、
+//! 運行管理者席の鍵 (`X-Device-Role: device-tenko-manager`。alc-app の運行管理者の画面の「アルコール検知メールの宛先」から)。
+//! それ以外は 403。送り手が無い → 503、宛先が 0 → 409、送った → 200 `{"sent", "failed"}` (宛先ごとの成否・アドレスは返さない)。
 
 use std::sync::Arc;
 
@@ -356,7 +357,7 @@ pub(crate) fn error(status: StatusCode, word: &'static str) -> Response {
 }
 
 /// `POST /api/measurements/alert-test` — グループの使える宛先へ確認用の 1 通ずつを送る (測定は起こさない)。
-/// admin 以外 403 `forbidden`・送り手が無い 503 `mail_unavailable`・宛先が 0 (グループが無いも含む) 409 `no_recipients`・
+/// admin でも運行管理者席の鍵でもなければ 403 `forbidden`・送り手が無い 503 `mail_unavailable`・宛先が 0 (グループが無いも含む) 409 `no_recipients`・
 /// 宛先の引きの失敗 500 (本文なし)・送った 200 `{"sent", "failed"}`
 pub async fn alert_test(
     State(state): State<AppState>,
@@ -364,7 +365,7 @@ pub async fn alert_test(
     Extension(dev): Extension<DeviceDevSlot>,
     auth_user: Option<Extension<AuthUser>>,
 ) -> Response {
-    if !is_admin(&auth_user) {
+    if !is_admin(&auth_user) && !dev.is_tenko_manager() {
         return error(StatusCode::FORBIDDEN, "forbidden");
     }
     let Some(mailer) = state.mailer.clone() else {

@@ -630,6 +630,45 @@ async fn test_alert_test_is_admin_only() {
 }
 
 #[tokio::test]
+async fn test_alert_test_accepts_the_tenko_manager_device_key_only() {
+    let (tenant, _) = setup(&["a@example.test"]).await;
+    let mailer = Arc::new(MockMailer::default());
+    let app = app_with(rt_client().await, &mailer);
+    let key =
+        |role: &'static str| -> [(&'static str, &'static str); 1] { [("X-Device-Role", role)] };
+
+    // 運行管理者席の鍵 (alc-app の運行管理者の画面から) は admin でなくても送れる
+    let res = call_raw(
+        &app,
+        "POST",
+        ALERT_TEST,
+        Some(tenant),
+        &key("device-tenko-manager"),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.json(), json!({ "sent": 1, "failed": 0 }));
+    assert_eq!(mailer.attempted(), ["a@example.test"]);
+
+    // ほかの端末の鍵 (キオスク・測定台) は 403
+    for role in ["device-kiosk", "device-bp-station"] {
+        let res = call_raw(
+            &app,
+            "POST",
+            ALERT_TEST,
+            Some(tenant),
+            &key(role),
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(res.status, 403, "{role}");
+        assert_eq!(res.json(), json!({ "error": "forbidden" }));
+    }
+    assert_eq!(mailer.attempted().len(), 1);
+}
+
+#[tokio::test]
 async fn test_alert_test_without_mailer_is_503() {
     let (tenant, _) = setup(&["a@example.test"]).await;
     let app = build_mailer(rt_client().await, None);
