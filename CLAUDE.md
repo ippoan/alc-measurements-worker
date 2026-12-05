@@ -52,6 +52,8 @@ DB テストは使い捨ての postgres:17 へ。URL が無ければ失敗 (skip
   (`tenko::flow::ListedSession`。1 件取得・各段の応答の `TenkoSession` には足さない。Refs ippoan/alc-app#793)。
 
 ## アルコール検知メール (`alert.rs`・`src/mail.rs`)
+開発用の端末 (`X-Device-Dev: 1`) の検知は別のグループ「アルコール検知 (開発用)」(`ALERT_GROUP_DEV`。alc-notify-worker の `?dev=1` と同じ名前) にだけ送り、
+件名の先頭に `【開発用】`。テスト送信も `?dev=1` か開発用の端末の要求なら開発用のグループへ。notify の表の RLS は tenant だけ (dev の軸は無い)。
 DB の列 `alcohol_level` が **旧が NULL か 0 以下 → 新が 0 より上** になった保存だけ、テナントの notify グループ「アルコール検知」
 (`notify_groups`・`notify_recipient_groups`・`notify_recipients` の既存の表。専用の表は作らない) の使える宛先 (`enabled`・email あり) へ
 **1 人 1 通**。PUT は tx の中で旧値を `FOR UPDATE` で読み、判定は UPDATE 後の値で見る (値を送らない PUT は COALESCE で旧値が残る)。
@@ -134,6 +136,6 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
   無い・過ぎた自動点呼は `ESCALATE` で遠隔点呼として続ける (`STAND_BP_MISSING_REASON`)。dev 端末と自動点呼でない点呼は切り替えない。
 - 点呼の webhook は送らない: `PendingFire` を応答の extension に入れ、`src/lib.rs` が `wait_until` で alc-tenko-worker の
   `/internal/webhooks/fire` へ渡す (Service Binding `ALC_TENKO`。本番 `alc-tenko`・staging `alc-tenko-staging`)。dev の要求は渡さない。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 46・api_db 10・files_db 14・normal_tenko_db 28・alert_db 30・deferred_tenko_db 14・bp_db 14・report_db 17・bp_settings_db 18・upload_db 2・tenko_flow_db 27) はテストを足したら上げる。
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 48・api_db 10・files_db 14・normal_tenko_db 28・alert_db 32・deferred_tenko_db 14・bp_db 14・report_db 17・bp_settings_db 18・upload_db 2・tenko_flow_db 27) はテストを足したら上げる。
 - public repo: ホスト名・account ID・tenant UUID・Hyperdrive の設定の ID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-trouble-worker と同じ rev)。
