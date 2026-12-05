@@ -8,7 +8,7 @@ mod support;
 
 use std::sync::Arc;
 
-use measurements::alert::{PendingAlert, ALERT_GROUP, PHOTO_NOTE};
+use measurements::alert::{PendingAlert, ALERT_GROUP, ALERT_GROUP_DEV, PHOTO_NOTE};
 use serde_json::{json, Value};
 use support::*;
 use uuid::Uuid;
@@ -769,4 +769,96 @@ async fn test_alert_test_lookup_failure_is_500_with_a_fixed_word() {
         "{logs:?}"
     );
     assert!(!logs[0].contains(&tenant.to_string()));
+}
+
+// ---- 開発用の端末 (X-Device-Dev: 1) は開発用のグループへ ----
+
+/// 本番のグループに `prod`、開発用のグループに `dev` を 1 人ずつ入れたテナントと乗務員
+async fn setup_with_dev_group(prod: &str, dev: &str) -> (Uuid, Uuid) {
+    let (tenant, emp) = setup(&[prod]).await;
+    let g = group(tenant, ALERT_GROUP_DEV).await;
+    member(tenant, g, Some(dev), true).await;
+    (tenant, emp)
+}
+
+#[tokio::test]
+async fn test_dev_device_detection_goes_only_to_the_dev_group() {
+    let (tenant, emp) = setup_with_dev_group("prod@example.test", "dev@example.test").await;
+    let mailer = Arc::new(MockMailer::default());
+    let app = app_with(rt_client().await, &mailer);
+
+    // 開発用の端末の検知は開発用のグループにだけ、件名に【開発用】
+    let mut body = measurement_body(emp, "pass", AT, false, None);
+    body["alcohol_value"] = json!(0.3);
+    let dev = [("X-Device-Dev", "1"), ("content-type", "application/json")];
+    let res = call_raw(
+        &app,
+        "POST",
+        "/api/measurements",
+        Some(tenant),
+        &dev,
+        serde_json::to_vec(&body).unwrap(),
+    )
+    .await;
+    assert_eq!(res.status, 201);
+    assert_eq!(mailer.sent_to(), ["dev@example.test"]);
+    assert_eq!(
+        mailer.sent()[0].subject,
+        "【開発用】アルコール検知: 山田太郎"
+    );
+
+    // 本番の端末の検知は本番のグループにだけ (件名に印なし)
+    post(&app, tenant, emp, 0.3).await;
+    assert_eq!(mailer.sent_to(), ["dev@example.test", "prod@example.test"]);
+    assert_eq!(mailer.sent()[1].subject, "アルコール検知: 山田太郎");
+}
+
+#[tokio::test]
+async fn test_alert_test_dev_query_or_dev_device_goes_to_the_dev_group() {
+    let (tenant, _) = setup_with_dev_group("prod@example.test", "dev@example.test").await;
+    let mailer = Arc::new(MockMailer::default());
+    let app = app_with(rt_client().await, &mailer);
+    let user = Uuid::new_v4().to_string();
+    let admin = [
+        ("X-User-ID", user.as_str()),
+        ("X-User-Email", "admin@example.test"),
+        ("X-User-Role", "admin"),
+    ];
+    let send = |uri: &'static str| call_raw(&app, "POST", uri, Some(tenant), &admin, Vec::new());
+
+    // ?dev=1 は開発用のグループへ、件名に【開発用】
+    let res = send("/api/measurements/alert-test?dev=1").await;
+    assert_eq!(res.status, 200);
+    assert_eq!(mailer.sent_to(), ["dev@example.test"]);
+    assert_eq!(
+        mailer.sent()[0].subject,
+        "【開発用】【テスト】アルコール検知: テスト送信"
+    );
+
+    // dev=1 以外の値・query 無しは本番のグループへ
+    send("/api/measurements/alert-test?dev=0").await;
+    send(ALERT_TEST).await;
+    assert_eq!(
+        mailer.sent_to(),
+        ["dev@example.test", "prod@example.test", "prod@example.test"]
+    );
+
+    // 開発用の運行管理者席の鍵 (dev の印付き) からの要求は query が無くても開発用のグループへ
+    let res = call_raw(
+        &app,
+        "POST",
+        ALERT_TEST,
+        Some(tenant),
+        &[
+            ("X-Device-Role", "device-tenko-manager"),
+            ("X-Device-Dev", "1"),
+        ],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    // sent_to() は並べ替えるので、最後に送った 1 通は sent() で見る
+    let last = mailer.sent().last().unwrap().clone();
+    assert_eq!(last.to, "dev@example.test");
+    assert!(last.subject.starts_with("【開発用】"));
 }

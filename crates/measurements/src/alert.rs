@@ -32,7 +32,7 @@ use std::sync::Arc;
 
 use alc_core_wasm::{AuthUser, DeviceDevSlot, TenantId};
 use alc_worker_db::{PgClient, TenantTx};
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -49,6 +49,30 @@ use crate::{set_device_dev, AppState, LogSink};
 
 /// 宛先のグループの名前 (テナントごとに notify の画面で作る。`notify_groups` は (tenant_id, name) が UNIQUE)
 pub const ALERT_GROUP: &str = "アルコール検知";
+
+/// 開発用の端末 (`X-Device-Dev: 1`) の検知の宛先のグループ。本番の宛先には送らない (alc-notify-worker の
+/// `/api/notify/alert-mail?dev=1` が編集するグループと同じ名前)
+pub const ALERT_GROUP_DEV: &str = "アルコール検知 (開発用)";
+
+/// 開発用の端末の検知の件名の先頭
+pub const DEV_SUBJECT_MARK: &str = "【開発用】";
+
+/// 宛先のグループの名前 (開発用の端末なら開発用のグループ)
+pub fn alert_group(dev: bool) -> &'static str {
+    if dev {
+        ALERT_GROUP_DEV
+    } else {
+        ALERT_GROUP
+    }
+}
+
+fn dev_mark(dev: bool) -> &'static str {
+    if dev {
+        DEV_SUBJECT_MARK
+    } else {
+        ""
+    }
+}
 
 /// 乗務員の名前が引けないときの表示
 pub const UNKNOWN_EMPLOYEE: &str = "不明";
@@ -103,8 +127,9 @@ pub fn should_alert(old: Option<f64>, new: Option<f64>) -> bool {
     new.is_some_and(|v| v > 0.0) && !old.is_some_and(|v| v > 0.0)
 }
 
-/// 件名と本文 (日本語。測定日時は日本時間)。乗務員名の改行は空白にする (件名に改行を入れさせない)
-pub fn compose(employee_name: &str, m: &Measurement) -> (String, String) {
+/// 件名と本文 (日本語。測定日時は日本時間)。乗務員名の改行は空白にする (件名に改行を入れさせない)。
+/// 開発用の端末の検知は件名の先頭に [`DEV_SUBJECT_MARK`]
+pub fn compose(employee_name: &str, m: &Measurement, dev: bool) -> (String, String) {
     let name = employee_name.replace(['\r', '\n'], " ");
     let jst = FixedOffset::east_opt(9 * 3600).expect("+09:00");
     let measured_at = m
@@ -112,7 +137,7 @@ pub fn compose(employee_name: &str, m: &Measurement) -> (String, String) {
         .with_timezone(&jst)
         .format("%Y-%m-%d %H:%M:%S");
     let level = m.alcohol_level.unwrap_or_default();
-    let subject = format!("{SUBJECT_PREFIX}{name}");
+    let subject = format!("{}{SUBJECT_PREFIX}{name}", dev_mark(dev));
     let body = format!(
         "アルコールが検知されました。\n\n\
          乗務員: {name}\n\
@@ -124,9 +149,9 @@ pub fn compose(employee_name: &str, m: &Measurement) -> (String, String) {
     (subject, body)
 }
 
-/// テスト送信の件名と本文 (乗務員名・測定値は入れない)
-pub fn compose_test() -> (String, String) {
-    let subject = format!("【テスト】{SUBJECT_PREFIX}テスト送信");
+/// テスト送信の件名と本文 (乗務員名・測定値は入れない)。開発用のグループへのテストは件名の先頭に [`DEV_SUBJECT_MARK`]
+pub fn compose_test(dev: bool) -> (String, String) {
+    let subject = format!("{}【テスト】{SUBJECT_PREFIX}テスト送信", dev_mark(dev));
     let body = "これはアルコール検知メールのテスト送信です。\n\
                 アルコール検知時には、この宛先に通知が届きます。\n"
         .to_owned();
@@ -165,7 +190,7 @@ pub async fn recipients(
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             set_device_dev(tx, dev).await?;
-            recipient_emails(tx, tenant_id, ALERT_GROUP).await
+            recipient_emails(tx, tenant_id, alert_group(dev)).await
         })
     })
     .await
@@ -181,7 +206,7 @@ async fn lookup(
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             set_device_dev(tx, dev).await?;
-            let (group_exists, emails) = recipient_emails(tx, tenant_id, ALERT_GROUP).await?;
+            let (group_exists, emails) = recipient_emails(tx, tenant_id, alert_group(dev)).await?;
             let name = tx
                 .query_typed_opt(
                     EMPLOYEE_NAME,
@@ -325,7 +350,7 @@ pub async fn prepare(
         (state.log)("measurements: alert skipped: no recipients");
         return None;
     }
-    let (subject, body) = compose(&name, m);
+    let (subject, body) = compose(&name, m, dev);
     Some(Outbox::new(mailer, emails, &subject, &body))
 }
 
@@ -356,13 +381,21 @@ pub(crate) fn error(status: StatusCode, word: &'static str) -> Response {
     (status, Json(json!({ "error": word }))).into_response()
 }
 
+/// `POST /api/measurements/alert-test` の query。`dev=1` のときだけ開発用のグループへ送る
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct AlertTestQuery {
+    pub dev: Option<String>,
+}
+
 /// `POST /api/measurements/alert-test` — グループの使える宛先へ確認用の 1 通ずつを送る (測定は起こさない)。
+/// 宛先は `?dev=1` か開発用の端末の要求なら開発用のグループ ([`ALERT_GROUP_DEV`])、それ以外は本番のグループ。
 /// admin でも運行管理者席の鍵でもなければ 403 `forbidden`・送り手が無い 503 `mail_unavailable`・宛先が 0 (グループが無いも含む) 409 `no_recipients`・
 /// 宛先の引きの失敗 500 (本文なし)・送った 200 `{"sent", "failed"}`
 pub async fn alert_test(
     State(state): State<AppState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
     Extension(dev): Extension<DeviceDevSlot>,
+    Query(q): Query<AlertTestQuery>,
     auth_user: Option<Extension<AuthUser>>,
 ) -> Response {
     if !is_admin(&auth_user) && !dev.is_tenko_manager() {
@@ -372,7 +405,8 @@ pub async fn alert_test(
         return error(StatusCode::SERVICE_UNAVAILABLE, "mail_unavailable");
     };
     let mut pg = state.pg.lock().await;
-    let found = recipients(&mut pg, tenant_id, dev.get()).await;
+    let to_dev = dev.get() || q.dev.as_deref() == Some("1");
+    let found = recipients(&mut pg, tenant_id, to_dev).await;
     drop(pg);
     let emails = match found {
         Ok((_, emails)) => emails,
@@ -381,7 +415,7 @@ pub async fn alert_test(
     if emails.is_empty() {
         return error(StatusCode::CONFLICT, "no_recipients");
     }
-    let (subject, body) = compose_test();
+    let (subject, body) = compose_test(to_dev);
     let (sent, failed) = deliver(Outbox::new(mailer, emails, &subject, &body), &state.log).await;
     Json(json!({ "sent": sent, "failed": failed })).into_response()
 }
@@ -437,7 +471,7 @@ mod tests {
             bp_excluded_reason: None,
             bp_excluded_by_name: None,
         };
-        let (subject, body) = compose("山田\r\n太郎", &m);
+        let (subject, body) = compose("山田\r\n太郎", &m, false);
         assert_eq!(subject, "アルコール検知: 山田  太郎");
         assert!(body.contains("乗務員: 山田  太郎\n"));
         assert!(body.contains("アルコール値: 0.15\n"));
@@ -447,11 +481,21 @@ mod tests {
 
     #[test]
     fn compose_test_has_no_driver_or_value() {
-        let (subject, body) = compose_test();
+        let (subject, body) = compose_test(false);
         assert_eq!(subject, "【テスト】アルコール検知: テスト送信");
         assert_eq!(
             body,
             "これはアルコール検知メールのテスト送信です。\nアルコール検知時には、この宛先に通知が届きます。\n"
+        );
+    }
+
+    #[test]
+    fn dev_uses_its_own_group_and_marks_the_subject() {
+        assert_eq!(alert_group(false), "アルコール検知");
+        assert_eq!(alert_group(true), "アルコール検知 (開発用)");
+        assert_eq!(
+            compose_test(true).0,
+            "【開発用】【テスト】アルコール検知: テスト送信"
         );
     }
 }
