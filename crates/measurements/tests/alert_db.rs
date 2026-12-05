@@ -819,28 +819,15 @@ async fn test_alert_test_dev_query_or_dev_device_goes_to_the_dev_group() {
     let mailer = Arc::new(MockMailer::default());
     let app = app_with(rt_client().await, &mailer);
     let user = Uuid::new_v4().to_string();
-    let admin_h = |extra: Option<(&'static str, &'static str)>| {
-        let mut h = vec![
-            ("X-User-ID", user.clone()),
-            ("X-User-Email", "admin@example.test".to_owned()),
-            ("X-User-Role", "admin".to_owned()),
-        ];
-        if let Some((k, v)) = extra {
-            h.push((k, v.to_owned()));
-        }
-        h
-    };
-    let send = |uri: &'static str, extra: Option<(&'static str, &'static str)>| {
-        let h = admin_h(extra);
-        let app = &app;
-        async move {
-            let refs: Vec<(&str, &str)> = h.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            call_raw(app, "POST", uri, Some(tenant), &refs, Vec::new()).await
-        }
-    };
+    let admin = [
+        ("X-User-ID", user.as_str()),
+        ("X-User-Email", "admin@example.test"),
+        ("X-User-Role", "admin"),
+    ];
+    let send = |uri: &'static str| call_raw(&app, "POST", uri, Some(tenant), &admin, Vec::new());
 
     // ?dev=1 は開発用のグループへ、件名に【開発用】
-    let res = send("/api/measurements/alert-test?dev=1", None).await;
+    let res = send("/api/measurements/alert-test?dev=1").await;
     assert_eq!(res.status, 200);
     assert_eq!(mailer.sent_to(), ["dev@example.test"]);
     assert_eq!(
@@ -849,14 +836,26 @@ async fn test_alert_test_dev_query_or_dev_device_goes_to_the_dev_group() {
     );
 
     // dev=1 以外の値・query 無しは本番のグループへ
-    send("/api/measurements/alert-test?dev=0", None).await;
-    send(ALERT_TEST, None).await;
+    send("/api/measurements/alert-test?dev=0").await;
+    send(ALERT_TEST).await;
     assert_eq!(
         mailer.sent_to(),
         ["dev@example.test", "prod@example.test", "prod@example.test"]
     );
 
-    // 開発用の端末からの要求は query が無くても開発用のグループへ
-    send(ALERT_TEST, Some(("X-Device-Dev", "1"))).await;
+    // 開発用の運行管理者席の鍵 (dev の印付き) からの要求は query が無くても開発用のグループへ
+    let res = call_raw(
+        &app,
+        "POST",
+        ALERT_TEST,
+        Some(tenant),
+        &[
+            ("X-Device-Role", "device-tenko-manager"),
+            ("X-Device-Dev", "1"),
+        ],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(res.status, 200);
     assert_eq!(mailer.sent_to().last().unwrap(), "dev@example.test");
 }
