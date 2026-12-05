@@ -324,7 +324,7 @@ pub mod sql {
     );
 
     /// [`LIST`] の端末の列の位置 ([`SESSION_COLUMNS`] の直後)
-    pub const LIST_DEVICE_COL: usize = 58;
+    pub const LIST_DEVICE_COL: usize = 59;
 
     /// 未消費の予定。$1 id / $2 tenant_id → employee_id, tenko_type, responsible_manager_name, vehicle_number
     pub const SCHEDULE_UNCONSUMED: &str =
