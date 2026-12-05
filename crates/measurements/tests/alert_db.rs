@@ -857,5 +857,8 @@ async fn test_alert_test_dev_query_or_dev_device_goes_to_the_dev_group() {
     )
     .await;
     assert_eq!(res.status, 200);
-    assert_eq!(mailer.sent_to().last().unwrap(), "dev@example.test");
+    // sent_to() は並べ替えるので、最後に送った 1 通は sent() で見る
+    let last = mailer.sent().last().unwrap().clone();
+    assert_eq!(last.to, "dev@example.test");
+    assert!(last.subject.starts_with("【開発用】"));
 }
