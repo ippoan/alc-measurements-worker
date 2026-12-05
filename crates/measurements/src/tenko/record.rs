@@ -90,6 +90,8 @@ pub struct TenkoSession {
     pub alternative_measure: Option<String>,
     /// キオスクで自己再開したときの本人確認の方法: `vein` / `face` (業務前 十三。migration 209)
     pub resume_identity_method: Option<String>,
+    /// 測定で体温・血圧の段をスキップした (通常点呼の「スキップ」。alc-migrations 229)。NULL はスキップしていない
+    pub medical_skipped: Option<bool>,
 }
 
 impl TxOutput for TenkoSession {}
@@ -111,7 +113,8 @@ pub const SESSION_COLUMNS: &str = "s.id, s.tenant_id, s.employee_id, s.schedule_
      s.carins_cert_no, s.carins_vehicle_id, s.carins_expires_on, s.carins_matched_by, s.escalated_to_remote_at, \
      s.remote_escalation_reason, s.manager_judgment, s.manager_judgment_reason, s.manager_judgment_by, \
      s.manager_judgment_method, s.identity_method, s.created_at, s.updated_at, s.vehicle_number, \
-     s.vehicle_number_source, s.resumed_by_name, s.alternative_measure, s.resume_identity_method";
+     s.vehicle_number_source, s.resumed_by_name, s.alternative_measure, s.resume_identity_method, \
+     m.medical_skipped";
 
 /// セッション `s` が指す測定 `m` (無ければ値の欄は全部 NULL)
 pub const MEASUREMENT_JOIN: &str =
@@ -187,6 +190,7 @@ impl TenkoSession {
             resumed_by_name: r.get(55),
             alternative_measure: r.get(56),
             resume_identity_method: r.get(57),
+            medical_skipped: r.get(58),
         }
     }
 }
@@ -489,10 +493,10 @@ mod tests {
 
     #[test]
     fn session_columns_match_the_struct() {
-        // 位置で読むので、列の数と欄の数が合っていること (from_row の最後の位置 57 + 1)
-        assert_eq!(SESSION_COLUMNS.split(',').count(), 58);
+        // 位置で読むので、列の数と欄の数が合っていること (from_row の最後の位置 58 + 1)
+        assert_eq!(SESSION_COLUMNS.split(',').count(), 59);
         let json = serde_json::to_value(sample_session()).unwrap();
-        assert_eq!(json.as_object().unwrap().len(), 58);
+        assert_eq!(json.as_object().unwrap().len(), 59);
     }
 
     pub(crate) fn sample_session() -> TenkoSession {
@@ -558,6 +562,7 @@ mod tests {
             resumed_by_name: None,
             alternative_measure: None,
             resume_identity_method: None,
+            medical_skipped: None,
         }
     }
 

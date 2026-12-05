@@ -11,7 +11,7 @@ use support::*;
 use uuid::Uuid;
 
 /// rust の `Measurement` の JSON の key (応答の形。rust の mock テストの一覧と同じ)
-const MEASUREMENT_KEYS: [&str; 23] = [
+const MEASUREMENT_KEYS: [&str; 24] = [
     "alcohol_value",
     "bp_excluded_at",
     "bp_excluded_by_name",
@@ -27,6 +27,7 @@ const MEASUREMENT_KEYS: [&str; 23] = [
     "measured_at",
     "medical_manual_input",
     "medical_measured_at",
+    "medical_skipped",
     "pulse",
     "result_type",
     "status",
@@ -351,6 +352,7 @@ async fn test_update_measurement() {
             "medical_measured_at": "2026-09-12T02:59:00Z",
             "face_verified": false,
             "medical_manual_input": true,
+            "medical_skipped": true,
             "face_photo_url": "https://example.invalid/f.jpg",
             "video_url": "https://example.invalid/v.webm",
         }),
@@ -368,6 +370,8 @@ async fn test_update_measurement() {
     assert_eq!(json2["medical_measured_at"], "2026-09-12T02:59:00Z");
     assert_eq!(json2["face_verified"], false);
     assert_eq!(json2["medical_manual_input"], true);
+    assert!(json1["medical_skipped"].is_null(), "送らなければ NULL");
+    assert_eq!(json2["medical_skipped"], true);
     assert_eq!(json2["face_photo_url"], "https://example.invalid/f.jpg");
     assert_eq!(json2["video_url"], "https://example.invalid/v.webm");
     assert_eq!(json2["created_at"], json1["created_at"]);

@@ -107,6 +107,7 @@ pub mod sql {
                  face_verified = COALESCE($12, face_verified), \
                  medical_manual_input = COALESCE($13, medical_manual_input), \
                  video_url = COALESCE($14, video_url), \
+                 medical_skipped = COALESCE($18, medical_skipped), \
                  tenko_pending = CASE WHEN $17::jsonb IS NOT NULL AND status <> 'completed' \
                                        AND COALESCE($1, status) = 'completed' \
                                       THEN $17 ELSE tenko_pending END, \
@@ -350,6 +351,7 @@ pub async fn update(
                             (&id, Type::UUID),
                             (&tenant_id, Type::UUID),
                             (&pending, Type::JSONB),
+                            (&input.medical_skipped, Type::BOOL),
                         ],
                     )
                     .await?;

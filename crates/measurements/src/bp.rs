@@ -284,6 +284,7 @@ mod tests {
             bp_excluded_at: None,
             bp_excluded_reason: None,
             bp_excluded_by_name: None,
+            medical_skipped: None,
         }
     }
 

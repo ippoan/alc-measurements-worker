@@ -1485,3 +1485,35 @@ async fn test_put_it_tenko_fires_pending_once() {
     put(dev, b, true).await;
     assert_eq!(tenko.requests().len(), 1);
 }
+
+#[tokio::test]
+async fn test_skipped_medical_is_written_to_the_record() {
+    // 通常点呼の体温の段を「スキップ」した保存: 体温は無いまま、点呼の記録にスキップの印が残る (alc-migrations 229)
+    let app = app().await;
+    let tenant = tenant().await;
+    let emp = employee(tenant, "運行者", "NT-SKIP").await;
+
+    let m_id = start_measurement(&app, tenant, emp).await;
+    let mut body = completed_body("normal", "2026-09-12T10:30:00Z", true, None, None);
+    body.as_object_mut().unwrap().remove("temperature");
+    body["medical_skipped"] = Value::from(true);
+    let json = put_measurement_ok(&app, tenant, &m_id, &body).await;
+    assert_eq!(json["medical_skipped"], true);
+    assert!(json["temperature"].is_null());
+    assert!(json["tenko_session_id"].is_string());
+
+    let rec = admin()
+        .await
+        .query_one(
+            "SELECT temperature, record_data->>'medical_skipped' FROM alc_api.tenko_records WHERE tenant_id = $1",
+            &[&tenant],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rec.get::<_, Option<f64>>(0), None);
+    assert_eq!(
+        rec.get::<_, Option<String>>(1).as_deref(),
+        Some("true"),
+        "点呼記録 (record_data) にスキップの印が入る"
+    );
+}
