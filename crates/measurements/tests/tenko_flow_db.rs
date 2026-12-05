@@ -493,6 +493,85 @@ async fn pre_operation_auto_flow_writes_record() {
     assert!(events(&app).is_empty());
 }
 
+/// 開発用の端末は予定なしでも `自動点呼` を名乗れば、その場で開発用の予定を作って自動点呼で始める。
+/// 本番の端末が名乗っても無視し、予定なしは遠隔点呼のまま
+#[tokio::test]
+async fn dev_device_starts_auto_without_schedule() {
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "開発 一郎").await;
+    let body =
+        json!({ "employee_id": emp, "tenko_type": "pre_operation", "tenko_method": "自動点呼" });
+    let got = call_with(
+        &app,
+        "POST",
+        "/api/tenko/sessions/start",
+        Some(t),
+        &[("X-Device-Dev", "1")],
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(got.status, 201);
+    let s = got.json();
+    assert_eq!(
+        (
+            s["status"].clone(),
+            s["tenko_method"].clone(),
+            s["responsible_manager_name"].clone(),
+        ),
+        (json!("medical_pending"), json!("自動点呼"), json!("開発用"))
+    );
+    let sid: Uuid = s["schedule_id"].as_str().unwrap().parse().unwrap();
+    let row = admin()
+        .await
+        .query_one(
+            "SELECT is_dev, consumed, consumed_by_session_id::text, instruction \
+             FROM alc_api.tenko_schedules WHERE id = $1",
+            &[&sid],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            row.get::<_, bool>(0),
+            row.get::<_, bool>(1),
+            row.get::<_, Option<String>>(2),
+            row.get::<_, Option<String>>(3),
+        ),
+        (
+            true,
+            true,
+            s["id"].as_str().map(str::to_owned),
+            Some("開発用の点呼 (予定なしで開始)".to_owned())
+        )
+    );
+
+    // 業務後は指示なしの予定
+    let post = call_with(
+        &app,
+        "POST",
+        "/api/tenko/sessions/start",
+        Some(t),
+        &[("X-Device-Dev", "1")],
+        Some(json!({ "employee_id": emp, "tenko_type": "post_operation", "tenko_method": "自動点呼" })),
+    )
+    .await
+    .json();
+    assert_eq!(
+        (post["status"].clone(), post["tenko_method"].clone()),
+        (json!("identity_verified"), json!("自動点呼"))
+    );
+
+    // 本番の端末は名乗っても遠隔点呼 (予定は作らない)
+    let prod = send(&app, "POST", "/api/tenko/sessions/start", t, Some(body))
+        .await
+        .json();
+    assert_eq!(
+        (prod["tenko_method"].clone(), prod["schedule_id"].clone()),
+        (json!("遠隔点呼"), Value::Null)
+    );
+}
+
 /// 業務後の遠隔点呼 (予定なし): アルコール → 運行報告 (指示が無ければ判定待ち)。報告は webhook を積む。
 /// 予定の指示があれば指示の確認へ進み、記録はまだ書かない
 #[tokio::test]
