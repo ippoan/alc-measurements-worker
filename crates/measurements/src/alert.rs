@@ -471,6 +471,7 @@ mod tests {
             bp_excluded_reason: None,
             bp_excluded_by_name: None,
             medical_skipped: None,
+            interrupt_reason: None,
         };
         let (subject, body) = compose("山田\r\n太郎", &m, false);
         assert_eq!(subject, "アルコール検知: 山田  太郎");

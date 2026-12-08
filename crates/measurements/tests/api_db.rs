@@ -11,7 +11,7 @@ use support::*;
 use uuid::Uuid;
 
 /// rust の `Measurement` の JSON の key (応答の形。rust の mock テストの一覧と同じ)
-const MEASUREMENT_KEYS: [&str; 24] = [
+const MEASUREMENT_KEYS: [&str; 25] = [
     "alcohol_value",
     "bp_excluded_at",
     "bp_excluded_by_name",
@@ -24,6 +24,7 @@ const MEASUREMENT_KEYS: [&str; 24] = [
     "face_photo_url",
     "face_verified",
     "id",
+    "interrupt_reason",
     "measured_at",
     "medical_manual_input",
     "medical_measured_at",
@@ -927,4 +928,152 @@ async fn test_device_id_header_goes_to_created_rows_only() {
     assert!(logs
         .iter()
         .all(|l| !l.contains("a b") && !l.contains("日本")));
+}
+
+#[tokio::test]
+async fn test_interrupt_started_measurement() {
+    // 途中でやめた測定 (Refs ippoan/alc-app#857): started の行にだけ status = interrupted と理由が入る
+    let app = app().await;
+    let tenant = tenant().await;
+    let emp = employee(tenant, "運行者", "IN1").await;
+    let m_id = start_measurement(&app, tenant, emp).await;
+
+    let json = put_measurement_ok(
+        &app,
+        tenant,
+        &m_id,
+        &json!({ "status": "interrupted", "interrupt_reason": "cancel" }),
+    )
+    .await;
+    assert_eq!(json["status"], "interrupted");
+    assert_eq!(json["interrupt_reason"], "cancel");
+    assert_eq!(measurement_status(&m_id).await, "interrupted");
+    let got: Option<String> = admin()
+        .await
+        .query_one(
+            "SELECT interrupt_reason FROM alc_api.measurements WHERE id = $1",
+            &[&Uuid::parse_str(&m_id).unwrap()],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(got.as_deref(), Some("cancel"));
+
+    // 中断済みの行にもう一度 interrupted を送っても当たらない (404)
+    let res = put_measurement(
+        &app,
+        tenant,
+        &m_id,
+        &json!({ "status": "interrupted", "interrupt_reason": "left" }),
+    )
+    .await;
+    assert_eq!(res.status, 404);
+
+    // 理由の left も通る
+    let m2 = start_measurement(&app, tenant, emp).await;
+    let json = put_measurement_ok(
+        &app,
+        tenant,
+        &m2,
+        &json!({ "status": "interrupted", "interrupt_reason": "left" }),
+    )
+    .await;
+    assert_eq!(json["interrupt_reason"], "left");
+
+    // 中断しない測定の interrupt_reason は NULL
+    let m3 = start_measurement(&app, tenant, emp).await;
+    let json = put_measurement_ok(&app, tenant, &m3, &json!({ "temperature": 36.5 })).await;
+    assert!(json["interrupt_reason"].is_null());
+}
+
+#[tokio::test]
+async fn test_interrupt_completed_measurement_is_404() {
+    // 完了済みの測定に interrupted を送っても変えない (404。行は completed のまま)
+    let app = app().await;
+    let tenant = tenant().await;
+    let emp = employee(tenant, "運行者", "IN2").await;
+    let m_id = start_measurement(&app, tenant, emp).await;
+    put_measurement_ok(
+        &app,
+        tenant,
+        &m_id,
+        &completed_body("pass", "2026-09-12T03:00:00Z", false, None, None),
+    )
+    .await;
+
+    let res = put_measurement(
+        &app,
+        tenant,
+        &m_id,
+        &json!({ "status": "interrupted", "interrupt_reason": "cancel" }),
+    )
+    .await;
+    assert_eq!(res.status, 404);
+    assert_eq!(measurement_status(&m_id).await, "completed");
+    let json = call(
+        &app,
+        "GET",
+        &format!("/api/measurements/{m_id}"),
+        Some(tenant),
+        None,
+    )
+    .await
+    .json();
+    assert!(json["interrupt_reason"].is_null());
+
+    // 完了済みの行へのほかの保存 (録画の URL 等) は今までどおり通る
+    let res = put_measurement(
+        &app,
+        tenant,
+        &m_id,
+        &json!({ "video_url": "https://example.invalid/v.webm" }),
+    )
+    .await;
+    assert_eq!(res.status, 200);
+}
+
+#[tokio::test]
+async fn test_interrupt_reason_outside_the_list_is_400() {
+    let app = app().await;
+    let tenant = tenant().await;
+    let emp = employee(tenant, "運行者", "IN3").await;
+    let m_id = start_measurement(&app, tenant, emp).await;
+
+    for body in [
+        json!({ "status": "interrupted", "interrupt_reason": "other" }),
+        json!({ "status": "aborted", "interrupt_reason": "cancel" }),
+    ] {
+        let res = put_measurement(&app, tenant, &m_id, &body).await;
+        assert_eq!(res.status, 400, "{body}");
+    }
+    assert_eq!(measurement_status(&m_id).await, "started", "400 は変えない");
+}
+
+#[tokio::test]
+async fn test_interrupt_does_not_record_tenko() {
+    // 点呼の印付きでも、中断した測定は点呼のセッション・記録を作らない
+    let app = app().await;
+    let tenant = tenant().await;
+    let emp = employee(tenant, "運行者", "IN4").await;
+    let m_id = start_measurement(&app, tenant, emp).await;
+
+    let json = put_measurement_ok(
+        &app,
+        tenant,
+        &m_id,
+        &json!({
+            "status": "interrupted",
+            "interrupt_reason": "cancel",
+            "record_as_tenko": true,
+            "alcohol_value": 0.0,
+            "result_type": "pass",
+            "systolic": 120,
+        }),
+    )
+    .await;
+    assert_eq!(json["status"], "interrupted");
+    assert!(json["tenko_session_id"].is_null());
+    assert!(json.get("tenko_pending").is_none());
+    assert_eq!(counts_any_method(tenant).await, (0, 0));
+    assert!(sessions_for_measurement(tenant, &m_id).await.is_empty());
 }

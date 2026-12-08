@@ -42,8 +42,11 @@ use crate::{set_device_dev, AppState, LogSink};
 /// 測定の結果 (`measurements_result_check` と同じ 5 つ)
 pub const VALID_RESULTS: [&str; 5] = ["pass", "fail", "normal", "over", "error"];
 
-/// 測定の状態 (`measurements_status_check` と同じ 2 つ)
-pub const VALID_STATUSES: [&str; 2] = ["started", "completed"];
+/// 測定の状態 (`measurements_status_check` と同じ 3 つ。`interrupted` は途中でやめた測定。alc-migrations 232)
+pub const VALID_STATUSES: [&str; 3] = ["started", "completed", "interrupted"];
+
+/// 中断の理由 (`measurements.interrupt_reason` の CHECK と同じ 2 つ。Refs ippoan/alc-app#857)
+pub const VALID_INTERRUPT_REASONS: [&str; 2] = ["cancel", "left"];
 
 /// 通常点呼の記録に付けられる種別 (`tenko_sessions_tenko_type_check` と同じ 3 つ)
 pub const VALID_TENKO_TYPES: [&str; 3] = ["normal", "pre_operation", "post_operation"];
@@ -89,7 +92,9 @@ pub mod sql {
 
     /// 来た欄だけ変える。`$17` (確定を後回しにする点呼の入力) は、この保存で status が completed になる回
     /// (SET の右辺の `status` は保存の前の値) にだけ `tenko_pending` へ入れる — 後の保存 (録画の URL 等) では上書きしない。
-    /// 最後の列 (測定の列の後ろ) は保存の後に確定待ちかどうか
+    /// 最後の列 (測定の列の後ろ) は保存の後に確定待ちかどうか。
+    /// `status = 'interrupted'` の保存は `started` の行にだけ当たる (完了済み・中断済みの行は 0 行 = 404)。
+    /// ほかの保存はこの条件に掛からない
     pub fn update() -> String {
         format!(
             "UPDATE measurements SET \
@@ -108,11 +113,13 @@ pub mod sql {
                  medical_manual_input = COALESCE($13, medical_manual_input), \
                  video_url = COALESCE($14, video_url), \
                  medical_skipped = COALESCE($18, medical_skipped), \
+                 interrupt_reason = COALESCE($19, interrupt_reason), \
                  tenko_pending = CASE WHEN $17::jsonb IS NOT NULL AND status <> 'completed' \
                                        AND COALESCE($1, status) = 'completed' \
                                       THEN $17 ELSE tenko_pending END, \
                  updated_at = NOW() \
              WHERE id = $15 AND tenant_id = $16 \
+               AND ($1::text IS DISTINCT FROM 'interrupted' OR status = 'started') \
              RETURNING {MEASUREMENT_COLUMNS}, tenko_pending IS NOT NULL"
         )
     }
@@ -352,6 +359,7 @@ pub async fn update(
                             (&tenant_id, Type::UUID),
                             (&pending, Type::JSONB),
                             (&input.medical_skipped, Type::BOOL),
+                            (&input.interrupt_reason, Type::TEXT),
                         ],
                     )
                     .await?;
@@ -361,8 +369,9 @@ pub async fn update(
                 let m = Measurement::from_row(&row);
                 let tenko_pending: bool = row.get(MEASUREMENT_COLUMN_COUNT);
                 // 入力に値が無くても COALESCE で旧値が残るので、input ではなく UPDATE 後の m で見る
+                // 中断した測定 (status = interrupted) はアルコール検知メールを出さない (血圧の通知・点呼の記録は completed だけ)
                 let triggers = Triggers {
-                    alert: should_alert(old_level, m.alcohol_level),
+                    alert: m.status != "interrupted" && should_alert(old_level, m.alcohol_level),
                     bp: should_notify(old_systolic, &m),
                 };
                 // 確定待ちの測定 (この保存で入れた、または前の保存で入れてまだ確定していない) は記録を作らない
@@ -539,6 +548,7 @@ async fn update_measurement(
 > {
     check_opt(&body.result_type, &VALID_RESULTS)?;
     check_opt(&body.status, &VALID_STATUSES)?;
+    check_opt(&body.interrupt_reason, &VALID_INTERRUPT_REASONS)?;
     check_opt(&body.tenko_type, &VALID_TENKO_TYPES)?;
     check_opt(&body.tenko_method, &VALID_TENKO_METHODS)?;
     check_opt(&body.identity_method, &VALID_IDENTITY_METHODS)?;
