@@ -285,6 +285,7 @@ mod tests {
             bp_excluded_reason: None,
             bp_excluded_by_name: None,
             medical_skipped: None,
+            interrupt_reason: None,
         }
     }
 
@@ -297,6 +298,8 @@ mod tests {
         // 完了でない・血圧が無い保存は送らない
         assert!(!should_notify(None, &measurement("started", Some(124))));
         assert!(!should_notify(None, &measurement("completed", None)));
+        // 中断した測定 (Refs ippoan/alc-app#857) も送らない
+        assert!(!should_notify(None, &measurement("interrupted", Some(124))));
     }
 
     #[test]

@@ -862,3 +862,23 @@ async fn test_alert_test_dev_query_or_dev_device_goes_to_the_dev_group() {
     assert_eq!(last.to, "dev@example.test");
     assert!(last.subject.starts_with("【開発用】"));
 }
+
+#[tokio::test]
+async fn test_put_interrupted_does_not_send() {
+    // 中断した測定 (Refs ippoan/alc-app#857) は値が 0 より上でもメールを出さない
+    let (tenant, emp) = setup(&["a@example.test"]).await;
+    let mailer = Arc::new(MockMailer::default());
+    let app = app_with(rt_client().await, &mailer);
+    let id = start_measurement(&app, tenant, emp).await;
+
+    let res = put_measurement_ok(
+        &app,
+        tenant,
+        &id,
+        &json!({ "status": "interrupted", "interrupt_reason": "left", "alcohol_value": 0.1 }),
+    )
+    .await;
+
+    assert_eq!(res["status"], "interrupted");
+    assert!(mailer.attempted().is_empty());
+}

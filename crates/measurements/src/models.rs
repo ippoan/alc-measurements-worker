@@ -43,6 +43,9 @@ pub struct Measurement {
     pub bp_excluded_by_name: Option<String>,
     /// 体温・血圧の段をスキップした (通常点呼の「スキップ」。alc-migrations 229)。NULL はスキップしていない
     pub medical_skipped: Option<bool>,
+    /// 途中でやめた測定 (status = `interrupted`) の理由。`cancel` = キャンセルした / `left` = 画面を離れた。
+    /// NULL は中断していない (alc-migrations 232。Refs ippoan/alc-app#857)
+    pub interrupt_reason: Option<String>,
 }
 
 impl TxOutput for Measurement {}
@@ -52,10 +55,10 @@ impl TxOutput for Measurement {}
 pub const MEASUREMENT_COLUMNS: &str = "id, tenant_id, employee_id, alcohol_level, result, device_use_count, \
      face_photo_url, video_url, measured_at, created_at, updated_at, status, \
      temperature, systolic, diastolic, pulse, medical_measured_at, face_verified, medical_manual_input, \
-     device_id, bp_excluded_at, bp_excluded_reason, bp_excluded_by_name, medical_skipped";
+     device_id, bp_excluded_at, bp_excluded_reason, bp_excluded_by_name, medical_skipped, interrupt_reason";
 
 /// [`MEASUREMENT_COLUMNS`] の列の数 (= その後ろに足した列の位置)
-pub const MEASUREMENT_COLUMN_COUNT: usize = 24;
+pub const MEASUREMENT_COLUMN_COUNT: usize = 25;
 
 impl Measurement {
     /// [`MEASUREMENT_COLUMNS`] の順で並んだ行から読む
@@ -85,6 +88,7 @@ impl Measurement {
             bp_excluded_reason: r.get(21),
             bp_excluded_by_name: r.get(22),
             medical_skipped: r.get(23),
+            interrupt_reason: r.get(24),
         }
     }
 }
@@ -186,6 +190,9 @@ pub struct UpdateMeasurement {
     pub medical_manual_input: Option<bool>,
     /// 体温・血圧の段をスキップした (alc-migrations 229)。送らなければ今の値のまま
     pub medical_skipped: Option<bool>,
+    /// 中断の理由 (`cancel` / `left`。alc-migrations 232)。送らなければ今の値のまま。
+    /// `status: "interrupted"` の保存は `started` の行にだけ効く (完了済みの行なら 0 行で 404。Refs ippoan/alc-app#857)
+    pub interrupt_reason: Option<String>,
 }
 
 /// `PUT /api/measurements/{id}` の応答 (rust の `UpdatedMeasurement`)。[`Measurement`] の欄がそのまま並び、
