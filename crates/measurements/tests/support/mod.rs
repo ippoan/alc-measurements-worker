@@ -20,7 +20,7 @@ use futures_util::future::BoxFuture;
 use futures_util::lock::Mutex;
 use measurements::alert::{AlertMail, AlertMailer, MailError, PendingAlert, SharedMailer};
 use measurements::bp::PendingBp;
-use measurements::files::{FileStore, SharedStore, StoreError};
+use measurements::files::{FileStore, SharedStore, StoreError, StoredObject};
 use measurements::service::{Service, ServiceRequest, ServiceResponse, SharedService, Unreachable};
 use measurements::tenko::fire::PendingFire;
 use measurements::{router, AppState};
@@ -327,7 +327,12 @@ pub struct MockStore {
     pub gets: StdMutex<Vec<String>>,
     pub puts: StdMutex<Vec<(String, String)>>,
     pub fail_put: std::sync::atomic::AtomicBool,
+    /// `list` を失敗させる
+    pub fail_list: std::sync::atomic::AtomicBool,
 }
+
+/// モックの `list` が返す置いた時刻 (固定)
+pub const MOCK_UPLOADED: &str = "2026-10-22T22:00:00.250Z";
 
 impl MockStore {
     pub fn with(key: &str, bytes: &[u8]) -> Arc<Self> {
@@ -378,6 +383,26 @@ impl FileStore for MockStore {
                 .push((key.to_owned(), content_type.to_owned()));
             self.objects.lock().unwrap().insert(key.to_owned(), bytes);
             Ok(())
+        })
+    }
+
+    fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Result<Vec<StoredObject>, StoreError>> {
+        Box::pin(async move {
+            if self.fail_list.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(StoreError("list"));
+            }
+            Ok(self
+                .objects
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(k, _)| k.starts_with(prefix))
+                .map(|(k, v)| StoredObject {
+                    key: k.clone(),
+                    size: v.len() as u64,
+                    uploaded: MOCK_UPLOADED.parse().unwrap(),
+                })
+                .collect())
         })
     }
 }

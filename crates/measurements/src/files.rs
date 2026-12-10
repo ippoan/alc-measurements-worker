@@ -33,6 +33,7 @@ use tokio_postgres::types::Type;
 use uuid::Uuid;
 
 use crate::measurements::get_one;
+use crate::models::Measurement;
 use crate::set_device_dev;
 use crate::{AppState, LogSink};
 
@@ -53,39 +54,55 @@ pub trait FileStore: Send + Sync {
         bytes: Vec<u8>,
         content_type: &'a str,
     ) -> BoxFuture<'a, Result<(), StoreError>>;
+
+    /// `prefix` で始まるキーを全部 (順は問わない。R2 は cursor で全部回す。通話の録画の一覧)
+    fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Result<Vec<StoredObject>, StoreError>>;
 }
 
 pub type SharedStore = Arc<dyn FileStore>;
 
-/// 口が返す 2 種類
+/// 置き場に在る 1 つ ([`FileStore::list`] が返す。キー・大きさ・置いた時刻)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredObject {
+    pub key: String,
+    pub size: u64,
+    pub uploaded: chrono::DateTime<chrono::Utc>,
+}
+
+/// 口が返す種類 (測定の顔写真・動画と、遠隔点呼の通話の録画 [`crate::call_recording`])
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Media {
     FacePhoto,
     Video,
+    /// 通話の録画。キーは保存した URL からではなく口が組み立てる ([`extract_key`] は通さない)
+    CallRecording,
 }
 
 impl Media {
     /// ログの段の名前
-    fn stage(self) -> &'static str {
+    pub(crate) fn stage(self) -> &'static str {
         match self {
             Self::FacePhoto => "face-photo",
             Self::Video => "video",
+            Self::CallRecording => "call-recording",
         }
     }
 
-    fn content_type(self) -> &'static str {
+    pub(crate) fn content_type(self) -> &'static str {
         match self {
             Self::FacePhoto => "image/jpeg",
-            Self::Video => "video/webm",
+            Self::Video | Self::CallRecording => "video/webm",
         }
     }
 
     /// キーの `{tenant_id}/` より後ろの (接頭辞, 拡張子)。間に uuid が入る
-    /// (rust-alc-api の upload.rs: `{tenant_id}/{uuid}.jpg`・`{tenant_id}/blow-video/{uuid}.webm`)
-    fn shape(self) -> (&'static str, &'static str) {
+    /// (rust-alc-api の upload.rs: `{tenant_id}/{uuid}.jpg`・`{tenant_id}/blow-video/{uuid}.webm`)。
+    /// 通話の録画は URL から読まないので `None`
+    fn shape(self) -> Option<(&'static str, &'static str)> {
         match self {
-            Self::FacePhoto => ("", ".jpg"),
-            Self::Video => ("blow-video/", ".webm"),
+            Self::FacePhoto => Some(("", ".jpg")),
+            Self::Video => Some(("blow-video/", ".webm")),
+            Self::CallRecording => None,
         }
     }
 }
@@ -100,7 +117,7 @@ const UUID_LEN: usize = 36;
 pub fn extract_key(url: &str, tenant_id: Uuid, media: Media) -> Option<String> {
     let marker = format!("/{tenant_id}/");
     let key = &url[url.rfind(&marker)? + 1..];
-    let (prefix, ext) = media.shape();
+    let (prefix, ext) = media.shape()?;
     let name = key
         .strip_prefix(&format!("{tenant_id}/"))?
         .strip_prefix(prefix)?
@@ -173,7 +190,10 @@ async fn get_face_photo(
     Extension(dev): Extension<DeviceDevSlot>,
     Path(id): Path<Uuid>,
 ) -> Result<Response, StatusCode> {
-    serve(state, tenant_id, dev, id, Media::FacePhoto).await
+    serve(state, tenant_id, dev, id, Media::FacePhoto, |m| {
+        m.face_photo_url
+    })
+    .await
 }
 
 async fn get_video(
@@ -182,7 +202,7 @@ async fn get_video(
     Extension(dev): Extension<DeviceDevSlot>,
     Path(id): Path<Uuid>,
 ) -> Result<Response, StatusCode> {
-    serve(state, tenant_id, dev, id, Media::Video).await
+    serve(state, tenant_id, dev, id, Media::Video, |m| m.video_url).await
 }
 
 /// 保存した URL の写真・動画を R2 から読む (口 [`serve`] と検知メールの添付で同じ手順)。URL → [`extract_key`]
@@ -200,7 +220,12 @@ pub async fn read_media(
         log(&format!("measurements: {stage} failed: key"));
         return None;
     };
-    match files.get(&key).await {
+    fetch(log, files, &key, stage).await
+}
+
+/// R2 の `key` を読む。失敗はログ 1 行 (`stage` と固定の語だけ。キーを出さない) を残して `None`
+async fn fetch(log: &LogSink, files: &SharedStore, key: &str, stage: &str) -> Option<Vec<u8>> {
+    match files.get(key).await {
         Ok(bytes) => Some(bytes),
         Err(e) => {
             log(&format!("measurements: {stage} failed: storage ({})", e.0));
@@ -215,6 +240,7 @@ async fn serve(
     dev: DeviceDevSlot,
     id: Uuid,
     media: Media,
+    pick: fn(Measurement) -> Option<String>,
 ) -> Result<Response, StatusCode> {
     let stage = media.stage();
     let Some(files) = state.files.clone() else {
@@ -230,12 +256,7 @@ async fn serve(
             .await
             .map_err(|e| state.db_fail(stage, &e))?
     };
-    let url = measurement
-        .and_then(|m| match media {
-            Media::FacePhoto => m.face_photo_url,
-            Media::Video => m.video_url,
-        })
-        .ok_or(StatusCode::NOT_FOUND)?;
+    let url = measurement.and_then(pick).ok_or(StatusCode::NOT_FOUND)?;
     respond(&state, &files, tenant_id, &url, media, stage).await
 }
 
@@ -248,9 +269,24 @@ async fn respond(
     media: Media,
     stage: &str,
 ) -> Result<Response, StatusCode> {
-    let bytes = read_media(&state.log, files, tenant_id, url, media, stage)
-        .await
-        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    let bytes = read_media(&state.log, files, tenant_id, url, media, stage).await;
+    reply(bytes, media)
+}
+
+/// 口が組み立てた R2 の `key` をそのまま読んで返す (通話の録画。読めなければ 500)
+pub(crate) async fn respond_key(
+    state: &AppState,
+    files: &SharedStore,
+    key: &str,
+    media: Media,
+) -> Result<Response, StatusCode> {
+    let bytes = fetch(&state.log, files, key, media.stage()).await;
+    reply(bytes, media)
+}
+
+/// 読めたバイト列を `media` の Content-Type と `Cache-Control` で返す (読めなければ 500)
+fn reply(bytes: Option<Vec<u8>>, media: Media) -> Result<Response, StatusCode> {
+    let bytes = bytes.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok((
         [
             (header::CONTENT_TYPE, media.content_type()),
@@ -343,5 +379,20 @@ mod tests {
         );
         // 最後の位置から後ろが形に合わなければ、手前が合っていても通さない
         assert_eq!(photo(&format!("https://h.test/{T}/{u}.jpg/{T}/x")), None);
+    }
+
+    #[test]
+    fn call_recordings_are_never_read_through_a_stored_url() {
+        let u = u();
+        assert_eq!(
+            extract_key(
+                &format!("https://h.test/{T}/{u}.webm"),
+                T,
+                Media::CallRecording
+            ),
+            None
+        );
+        assert_eq!(Media::CallRecording.content_type(), "video/webm");
+        assert_eq!(Media::CallRecording.stage(), "call-recording");
     }
 }

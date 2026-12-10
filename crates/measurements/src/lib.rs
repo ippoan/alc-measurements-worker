@@ -17,6 +17,8 @@
 //!   rust の `alc-misc` の upload.rs の写し (Refs ippoan/rust-alc-api#680)
 //! - [`bp_settings`] — 血圧の通知の設定 (`/api/bp-notify/...` の 4 口。admin だけ。本人への LINE WORKS と日報メールの宛先を
 //!   専用の表 `bp_notify_settings` で持つ)
+//! - [`call_recording`] — 遠隔点呼・IT点呼の通話の録画 (`/api/tenko-call-recordings/{session_id}...` の 3 口。R2 の
+//!   `call-recording/` に置く・一覧・配信)。rust に無い (Refs ippoan/alc-app#870)
 //! - [`alert`] — アルコール検知メール (測定のアルコール値が 0 より上になった保存で、notify のグループ「アルコール検知」の
 //!   メンバーへ 1 人 1 通。送り手は [`alert::AlertMailer`] で差し替える)
 //!
@@ -31,6 +33,7 @@ pub mod alert;
 pub mod bp;
 pub mod bp_limit;
 pub mod bp_settings;
+pub mod call_recording;
 pub mod carins;
 pub mod deferred;
 pub mod files;
@@ -111,6 +114,7 @@ pub fn router() -> Router<AppState> {
         .merge(files::router())
         .merge(upload::router())
         .merge(bp_settings::router())
+        .merge(call_recording::router())
         .merge(tenko::router())
         .route_layer(middleware::from_fn(require_tenant_header))
         .route_layer(middleware::from_fn(with_device_dev_slot));
