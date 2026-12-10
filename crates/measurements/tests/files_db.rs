@@ -341,3 +341,313 @@ async fn identity_event_face_photo() {
         ["measurements: identity-face-photo failed: storage (unconfigured)"]
     );
 }
+
+// ---- 遠隔点呼・IT点呼の通話の録画 (`/api/tenko-call-recordings/...`。Refs ippoan/alc-app#870) ----
+
+/// テストの `AppState.now` (2026-10-22T22:00:00Z) のミリ秒 = 上げたファイル名の `epoch_ms`
+const NOW_MS: &str = "1792706400000";
+const WEBM: &[u8] = b"\x1a\x45\xdf\xa3webm-bytes";
+
+/// `tenko_method` の点呼を 1 つ作る (superuser で)
+async fn call_session(tenant: Uuid, tenko_method: &str) -> Uuid {
+    let emp = employee(tenant, "運行者", &Uuid::new_v4().simple().to_string()[..8]).await;
+    admin()
+        .await
+        .query_one(
+            "INSERT INTO alc_api.tenko_sessions (tenant_id, employee_id, tenko_type, status, tenko_method) \
+             VALUES ($1, $2, 'pre_operation', 'identity_verified', $3) RETURNING id",
+            &[&tenant, &emp, &tenko_method],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+async fn put_recording(app: &App, tenant: Uuid, session: Uuid, query: &str, body: &[u8]) -> Got {
+    call_raw(
+        app,
+        "POST",
+        &format!("/api/tenko-call-recordings/{session}{query}"),
+        Some(tenant),
+        &[("content-type", "video/webm")],
+        body.to_vec(),
+    )
+    .await
+}
+
+async fn get_recordings(app: &App, tenant: Uuid, session: Uuid, name: Option<&str>) -> Got {
+    let uri = match name {
+        Some(n) => format!("/api/tenko-call-recordings/{session}/{n}"),
+        None => format!("/api/tenko-call-recordings/{session}"),
+    };
+    call(app, "GET", &uri, Some(tenant), None).await
+}
+
+/// 遠隔点呼: 上げる (キー・Content-Type・返す名前) → 一覧 (side・seq の順・形) → 1 つを再生
+#[tokio::test]
+async fn call_recordings_upload_list_and_play() {
+    let tenant = tenant().await;
+    let session = call_session(tenant, "遠隔点呼").await;
+    let store = std::sync::Arc::new(MockStore::default());
+    let app = build_with(rt_client().await, Some(shared(&store)));
+
+    for (query, name) in [
+        ("?side=manager&seq=0", format!("manager-0000-{NOW_MS}.webm")),
+        ("?side=driver&seq=12", format!("driver-0012-{NOW_MS}.webm")),
+        (
+            "?seq=0003&side=driver",
+            format!("driver-0003-{NOW_MS}.webm"),
+        ),
+    ] {
+        let res = put_recording(&app, tenant, session, query, WEBM).await;
+        assert_eq!(res.status, 200, "{query}");
+        assert_eq!(res.json(), json!({ "name": name }));
+        let key = format!("call-recording/{tenant}/{session}/{name}");
+        assert_eq!(
+            store.puts().last().unwrap(),
+            &(key.clone(), "video/webm".to_owned())
+        );
+        assert_eq!(store.objects.lock().unwrap()[&key], WEBM);
+    }
+    // 別の点呼・接頭辞の外のものは一覧に出ない
+    let other_session = call_session(tenant, "遠隔点呼").await;
+    store.objects.lock().unwrap().insert(
+        format!("call-recording/{tenant}/{other_session}/driver-0001-{NOW_MS}.webm"),
+        b"x".to_vec(),
+    );
+    store.objects.lock().unwrap().insert(
+        format!("call-recording/{tenant}/{session}/stray.bin"),
+        b"x".to_vec(),
+    );
+
+    let res = get_recordings(&app, tenant, session, None).await;
+    assert_eq!(res.status, 200);
+    let size = WEBM.len();
+    assert_eq!(
+        res.json(),
+        json!([
+            {"name": format!("driver-0003-{NOW_MS}.webm"), "side": "driver", "seq": 3, "size": size, "uploaded": MOCK_UPLOADED},
+            {"name": format!("driver-0012-{NOW_MS}.webm"), "side": "driver", "seq": 12, "size": size, "uploaded": MOCK_UPLOADED},
+            {"name": format!("manager-0000-{NOW_MS}.webm"), "side": "manager", "seq": 0, "size": size, "uploaded": MOCK_UPLOADED},
+        ])
+    );
+
+    let name = format!("driver-0012-{NOW_MS}.webm");
+    let res = get_recordings(&app, tenant, session, Some(&name)).await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.headers["content-type"], "video/webm");
+    assert_eq!(res.headers["cache-control"], "private, max-age=3600");
+    assert_eq!(res.body, WEBM);
+    assert_eq!(
+        store.gets(),
+        [format!("call-recording/{tenant}/{session}/{name}")]
+    );
+    assert!(app.logs().is_empty(), "{:?}", app.logs());
+}
+
+/// IT点呼の点呼にも上げられる (自動点呼・通常点呼は 409)
+#[tokio::test]
+async fn call_recordings_accept_it_tenko_sessions() {
+    let tenant = tenant().await;
+    let session = call_session(tenant, "IT点呼").await;
+    let store = std::sync::Arc::new(MockStore::default());
+    let app = build_with(rt_client().await, Some(shared(&store)));
+    let res = put_recording(&app, tenant, session, "?side=driver&seq=1", WEBM).await;
+    assert_eq!(res.status, 200);
+    assert_eq!(
+        res.json(),
+        json!({ "name": format!("driver-0001-{NOW_MS}.webm") })
+    );
+    assert_eq!(store.puts().len(), 1);
+}
+
+/// 上げる口の断り: query・本文の 400 → 点呼が無い・別 tenant の 404 → 点呼方法の 409 → R2 の 500・binding 無しの 503・DB の 500
+#[tokio::test]
+async fn call_recording_upload_rejections() {
+    let other = tenant().await;
+    let tenant = tenant().await;
+    let remote = call_session(tenant, "遠隔点呼").await;
+    let auto = call_session(tenant, "自動点呼").await;
+    let store = std::sync::Arc::new(MockStore::default());
+    let app = build_with(rt_client().await, Some(shared(&store)));
+
+    for query in [
+        "",
+        "?side=driver",
+        "?seq=1",
+        "?side=Driver&seq=1",
+        "?side=admin&seq=1",
+        "?side=driver&seq=10000",
+        "?side=driver&seq=-1",
+        "?side=driver&seq=x",
+    ] {
+        assert_eq!(
+            put_recording(&app, tenant, remote, query, WEBM)
+                .await
+                .status,
+            400,
+            "{query:?}"
+        );
+    }
+    // 本文が空
+    assert_eq!(
+        put_recording(&app, tenant, remote, "?side=driver&seq=1", b"")
+            .await
+            .status,
+        400
+    );
+    // session_id が UUID でない
+    let res = call_raw(
+        &app,
+        "POST",
+        "/api/tenko-call-recordings/not-a-uuid?side=driver&seq=1",
+        Some(tenant),
+        &[],
+        WEBM.to_vec(),
+    )
+    .await;
+    assert_eq!(res.status, 400);
+    // 点呼が無い・別の tenant の点呼
+    for (t, s) in [(tenant, Uuid::new_v4()), (other, remote)] {
+        assert_eq!(
+            put_recording(&app, t, s, "?side=driver&seq=1", WEBM)
+                .await
+                .status,
+            404
+        );
+    }
+    // 遠隔点呼でも IT点呼でもない
+    assert_eq!(
+        put_recording(&app, tenant, auto, "?side=driver&seq=1", WEBM)
+            .await
+            .status,
+        409
+    );
+    assert!(store.puts().is_empty());
+    assert!(app.logs().is_empty(), "{:?}", app.logs());
+
+    // R2 に置けない → 500
+    store
+        .fail_put
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        put_recording(&app, tenant, remote, "?side=driver&seq=1", WEBM)
+            .await
+            .status,
+        500
+    );
+    assert_eq!(
+        app.logs(),
+        ["measurements: call-recording upload failed: storage (put)"]
+    );
+
+    // R2 の binding が無い → 503
+    let no_store = build_with(rt_client().await, None);
+    assert_eq!(
+        put_recording(&no_store, tenant, remote, "?side=driver&seq=1", WEBM)
+            .await
+            .status,
+        503
+    );
+    assert_eq!(
+        no_store.logs(),
+        ["measurements: call-recording upload failed: storage (unconfigured)"]
+    );
+
+    // DB に繋がらない → 500
+    let broken = build_with(broken_client().await, Some(shared(&store)));
+    assert_eq!(
+        put_recording(&broken, tenant, remote, "?side=driver&seq=1", WEBM)
+            .await
+            .status,
+        500
+    );
+    assert!(broken.logs()[0].starts_with("measurements: call-recording upload failed: db ("));
+}
+
+/// 一覧・再生の断り: 名前の 400 → 点呼が無い・別 tenant の 404 → R2 の 500・binding 無しの 503・DB の 500。
+/// 点呼方法は見ない (自動点呼の点呼でも一覧は 200)
+#[tokio::test]
+async fn call_recording_list_and_play_rejections() {
+    let other = tenant().await;
+    let tenant = tenant().await;
+    let remote = call_session(tenant, "遠隔点呼").await;
+    let auto = call_session(tenant, "自動点呼").await;
+    let store = std::sync::Arc::new(MockStore::default());
+    let app = build_with(rt_client().await, Some(shared(&store)));
+    let name = format!("driver-0001-{NOW_MS}.webm");
+
+    // 点呼方法は見ない・録画が無ければ空
+    let res = get_recordings(&app, tenant, auto, None).await;
+    assert_eq!((res.status, res.json()), (200, json!([])));
+
+    for bad in [
+        "driver-1-1792706400000.webm",
+        "driver-0001-1792706400000.mp4",
+        "admin-0001-1792706400000.webm",
+        "x.webm",
+    ] {
+        assert_eq!(
+            get_recordings(&app, tenant, remote, Some(bad)).await.status,
+            400,
+            "{bad}"
+        );
+    }
+    for (t, s) in [(tenant, Uuid::new_v4()), (other, remote)] {
+        assert_eq!(get_recordings(&app, t, s, None).await.status, 404);
+        assert_eq!(get_recordings(&app, t, s, Some(&name)).await.status, 404);
+    }
+    assert!(store.gets().is_empty());
+    assert!(app.logs().is_empty(), "{:?}", app.logs());
+
+    // R2 に無い → 500
+    assert_eq!(
+        get_recordings(&app, tenant, remote, Some(&name))
+            .await
+            .status,
+        500
+    );
+    assert_eq!(
+        app.logs(),
+        ["measurements: call-recording failed: storage (missing)"]
+    );
+    // 一覧が引けない → 500
+    store
+        .fail_list
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(get_recordings(&app, tenant, remote, None).await.status, 500);
+    assert_eq!(
+        app.logs()[1],
+        "measurements: call-recording list failed: storage (list)"
+    );
+
+    // R2 の binding が無い → 503
+    let no_store = build_with(rt_client().await, None);
+    assert_eq!(
+        get_recordings(&no_store, tenant, remote, None).await.status,
+        503
+    );
+    assert_eq!(
+        get_recordings(&no_store, tenant, remote, Some(&name))
+            .await
+            .status,
+        503
+    );
+    assert_eq!(
+        no_store.logs(),
+        [
+            "measurements: call-recording list failed: storage (unconfigured)",
+            "measurements: call-recording failed: storage (unconfigured)"
+        ]
+    );
+
+    // DB に繋がらない → 500
+    let broken = build_with(broken_client().await, Some(shared(&store)));
+    assert_eq!(
+        get_recordings(&broken, tenant, remote, Some(&name))
+            .await
+            .status,
+        500
+    );
+    assert!(broken.logs()[0].starts_with("measurements: call-recording failed: db ("));
+}
