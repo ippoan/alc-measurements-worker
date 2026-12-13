@@ -327,7 +327,7 @@ async fn judgment_handler(
                 };
                 // dev でない運行管理者の鍵が判定できるのは IT点呼 と遠隔点呼の記録だけ (記録の列で決める)。
                 // 遠隔点呼は席の受け画面 (点呼受付) で通話して判定する。判定した人は通話前に指静脈で
-                // 確かめた運行管理者 (2026-12-02 ユーザー決定。取り消し・中断・再開は IT点呼 だけのまま)
+                // 確かめた運行管理者 (2026-12-02 ユーザー決定)。取り消し・中断・再開は範囲を絞らない (2026-12-14 ユーザー決定。flow.rs)
                 if cur.tenko_method != REMOTE && beyond_prod_manager(prod_manager, &cur) {
                     return Ok(StatusCode::FORBIDDEN.into());
                 }
