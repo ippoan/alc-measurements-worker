@@ -985,6 +985,60 @@ async fn safety_judgment_interrupt_resume_and_cancel() {
     );
 }
 
+/// 要件 10 の下限側: 切り替えていない点呼で、血圧の最低が下限を下回る・体温が下限を下回ると安全判定で中断する
+#[tokio::test]
+async fn safety_judgment_interrupts_below_lower_bounds() {
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "下限 一郎").await;
+    baseline(t, emp).await;
+    // 基準 120/80 ±10・36.5 ±0.5。最低 69 / 体温 35.9 は下限を下回る
+    for (values, item) in [
+        (
+            [
+                ("systolic", "120"),
+                ("diastolic", "69"),
+                ("temperature", "36.5"),
+            ],
+            "diastolic",
+        ),
+        (
+            [
+                ("systolic", "120"),
+                ("diastolic", "80"),
+                ("temperature", "35.9"),
+            ],
+            "temperature",
+        ),
+    ] {
+        let id = sess(
+            t,
+            emp,
+            "pre_operation",
+            "自動点呼",
+            "self_declaration_pending",
+            &values,
+        )
+        .await;
+        let s = send(
+            &app,
+            "PUT",
+            &format!("/api/tenko/sessions/{id}/self-declaration"),
+            t,
+            Some(json!({ "illness": false, "fatigue": false, "sleep_deprivation": false })),
+        )
+        .await
+        .json();
+        assert_eq!(
+            (
+                s["status"].clone(),
+                s["safety_judgment"]["failed_items"].clone()
+            ),
+            (json!("interrupted"), json!([item]))
+        );
+    }
+}
+
 /// 日常点検: 値は ok / ng だけ。NG は中止・記録・webhook。携行品のマスタが無ければ本人確認済みへ
 #[tokio::test]
 async fn daily_inspection_and_carrying_items() {
@@ -4668,6 +4722,11 @@ async fn get_shows_stand_bp_preview() {
         json!({ "systolic": 125, "diastolic": 85, "pulse": 70, "measured_at": "2026-10-22T21:45:00Z", "over": false })
     );
     assert_eq!(g["id"], json!(id.to_string()));
+    // 体温の基準値も並べる (キオスクが測った体温の許容外を出す)
+    assert_eq!(
+        g["temperature_baseline"],
+        json!({ "baseline": 36.5, "tolerance": 0.5 })
+    );
 
     // 基準値を超える (150/90) なら over
     let high = employee(t, "予告 二郎").await;
@@ -4688,7 +4747,16 @@ async fn get_shows_stand_bp_preview() {
         &[],
     )
     .await;
-    assert_eq!(get(id).await["stand_bp"]["over"], json!(false));
+    let g = get(id).await;
+    assert_eq!(g["stand_bp"]["over"], json!(false));
+    // 基準値の行が無ければ体温の基準値は null (欄は在る)
+    assert_eq!(
+        (
+            g.as_object().unwrap().contains_key("temperature_baseline"),
+            g["temperature_baseline"].clone()
+        ),
+        (true, Value::Null)
+    );
 
     // 有効時間を過ぎた (前日 = 10/22 23:00 JST) 血圧だけなら null
     let old = employee(t, "予告 四郎").await;
@@ -4709,7 +4777,9 @@ async fn get_shows_stand_bp_preview() {
         ("post_operation", "medical_pending"),
     ] {
         let id = sess(t, emp, tenko_type, "自動点呼", status, &[]).await;
-        assert!(!get(id).await.as_object().unwrap().contains_key("stand_bp"));
+        let g = get(id).await;
+        let o = g.as_object().unwrap();
+        assert!(!o.contains_key("stand_bp") && !o.contains_key("temperature_baseline"));
     }
 }
 
@@ -4796,4 +4866,274 @@ async fn stand_bp_over_tolerance_escalates() {
     let id = sess(t, edge, "pre_operation", "自動点呼", "medical_pending", &[]).await;
     let m = put(id, &[], medical.clone()).await;
     assert_eq!((method(&m), m["systolic"].clone()), (kept, json!(130)));
+}
+
+/// 体温が基準値の許容幅を外れた自動点呼も `PUT …/medical` で遠隔点呼へ切り替え (理由は体温の語。血圧も外れていれば血圧の語)、
+/// 運行管理者へ `tenko_escalated` を渡す (開発用の端末は切り替えるが渡さない)
+#[tokio::test]
+async fn temperature_over_tolerance_escalates_and_notifies() {
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "体温 一郎").await;
+    baseline(t, emp).await;
+    let put = |id: Uuid, h: &'static [(&'static str, &'static str)], body: Value| {
+        let app = &app;
+        async move {
+            send_h(
+                app,
+                "PUT",
+                &format!("/api/tenko/sessions/{id}/medical"),
+                t,
+                h,
+                Some(body),
+            )
+            .await
+            .json()
+        }
+    };
+    let method = |m: &Value| {
+        (
+            m["tenko_method"].clone(),
+            m["remote_escalation_reason"].clone(),
+        )
+    };
+
+    // 体温だけ外れる (37.1。基準 36.5 ±0.5)
+    let id = sess(t, emp, "pre_operation", "自動点呼", "medical_pending", &[]).await;
+    let body = json!({ "temperature": 37.1, "systolic": 120, "diastolic": 80 });
+    let m = put(id, &[], body).await;
+    assert_eq!(
+        (m["status"].clone(), method(&m)),
+        (
+            json!("self_declaration_pending"),
+            (
+                json!("遠隔点呼"),
+                json!("体温が平時の値の許容幅を超えている")
+            )
+        )
+    );
+    let ev = events(&app);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].0, "tenko_escalated");
+    let p = &ev[0].1;
+    assert_eq!(
+        (
+            p["event"].clone(),
+            p["tenant_id"].clone(),
+            p["timestamp"].clone()
+        ),
+        (
+            json!("tenko_escalated"),
+            json!(t.to_string()),
+            json!("2026-10-22T22:00:00Z")
+        )
+    );
+    assert_eq!(
+        p["data"],
+        json!({
+            "session_id": id.to_string(),
+            "employee_id": emp.to_string(),
+            "employee_name": "体温 一郎",
+            "tenko_type": "pre_operation",
+            "reason": "体温が平時の値の許容幅を超えている",
+            "systolic": 120,
+            "diastolic": 80,
+            "temperature": 37.1,
+            "baseline_systolic": 120,
+            "baseline_diastolic": 80,
+            "baseline_temperature": 36.5,
+        })
+    );
+
+    // 血圧も外れていれば血圧の語
+    let id = sess(t, emp, "pre_operation", "自動点呼", "medical_pending", &[]).await;
+    let body = json!({ "temperature": 37.1, "systolic": 140, "diastolic": 80 });
+    assert_eq!(
+        method(&put(id, &[], body).await),
+        (
+            json!("遠隔点呼"),
+            json!("血圧が平時の値の許容幅を超えている")
+        )
+    );
+    let ev = events(&app);
+    assert_eq!(
+        (ev.len(), ev[0].1["data"]["reason"].clone()),
+        (1, json!("血圧が平時の値の許容幅を超えている"))
+    );
+
+    // 開発用の端末でも切り替えるが、webhook は渡さない
+    let id = sess(
+        t,
+        emp,
+        "pre_operation",
+        "自動点呼",
+        "medical_pending",
+        &[("is_dev", "true")],
+    )
+    .await;
+    let body = json!({ "temperature": 37.1, "systolic": 120, "diastolic": 80 });
+    assert_eq!(
+        method(&put(id, &[("X-Device-Dev", "1")], body).await),
+        (
+            json!("遠隔点呼"),
+            json!("体温が平時の値の許容幅を超えている")
+        )
+    );
+    assert!(events(&app).is_empty());
+
+    // 測定台の血圧が無い切り替えは知らせない (理由も今どおり。上の PUT が血圧を残した社員とは別の社員で)
+    let bare = employee(t, "体温 二郎").await;
+    baseline(t, bare).await;
+    let id = sess(t, bare, "pre_operation", "自動点呼", "medical_pending", &[]).await;
+    let m = put(id, &[], json!({ "temperature": 37.1 })).await;
+    assert_eq!(
+        method(&m),
+        (
+            json!("遠隔点呼"),
+            json!("測定台の血圧が無い (または有効時間を過ぎた)")
+        )
+    );
+    assert!(events(&app).is_empty());
+}
+
+/// 体温・血圧の許容外で遠隔点呼へ切り替えた点呼は、安全判定で体温・血圧を理由に中断しない (差は残す)。
+/// 疾病・疲労・睡眠不足の申告は今どおり中断。測定台の血圧が無くて切り替えた点呼は今どおり体温・血圧でも中断
+#[tokio::test]
+async fn vitals_escalated_session_not_interrupted_by_vitals() {
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "切替 一郎").await;
+    baseline(t, emp).await;
+    let declare = |id: Uuid, fatigue: bool| {
+        let app = &app;
+        async move {
+            send(
+                app,
+                "PUT",
+                &format!("/api/tenko/sessions/{id}/self-declaration"),
+                t,
+                Some(json!({ "illness": false, "fatigue": fatigue, "sleep_deprivation": false })),
+            )
+            .await
+            .json()
+        }
+    };
+    let escalated = |reason: &'static str| async move {
+        sess(
+            t,
+            emp,
+            "pre_operation",
+            "遠隔点呼",
+            "self_declaration_pending",
+            &[
+                ("systolic", "150"),
+                ("diastolic", "80"),
+                ("temperature", "37.5"),
+                ("remote_escalation_reason", reason),
+            ],
+        )
+        .await
+    };
+    let judged = |s: &Value| {
+        (
+            s["status"].clone(),
+            s["safety_judgment"]["status"].clone(),
+            s["safety_judgment"]["failed_items"].clone(),
+        )
+    };
+
+    // 血圧・体温の語で切り替えた点呼: 申告が全部 OK なら中断せず日常点検へ (差は残る)
+    for reason in [
+        "'血圧が平時の値の許容幅を超えている'",
+        "'体温が平時の値の許容幅を超えている'",
+    ] {
+        let s = declare(escalated(reason).await, false).await;
+        assert_eq!(
+            judged(&s),
+            (json!("daily_inspection_pending"), json!("pass"), json!([]))
+        );
+        assert_eq!(
+            s["safety_judgment"]["medical_diffs"]["systolic_diff"],
+            json!(30)
+        );
+        assert_eq!(s["interrupted_at"], Value::Null);
+    }
+    assert!(events(&app).is_empty());
+
+    // 申告に疲労あり → 今どおり中断 (理由は申告だけ)
+    let id = escalated("'血圧が平時の値の許容幅を超えている'").await;
+    let s = declare(id, true).await;
+    assert_eq!(
+        judged(&s),
+        (json!("interrupted"), json!("fail"), json!(["fatigue"]))
+    );
+    assert_eq!(records(id).await.len(), 1);
+    let ev = events(&app);
+    assert_eq!(
+        (ev[0].0.as_str(), ev[0].1["data"]["failed_items"].clone()),
+        ("tenko_interrupted", json!(["fatigue"]))
+    );
+
+    // 測定台の血圧が無くて切り替えた点呼は今どおり体温・血圧でも中断
+    let s = declare(
+        escalated("'測定台の血圧が無い (または有効時間を過ぎた)'").await,
+        false,
+    )
+    .await;
+    assert_eq!(
+        judged(&s),
+        (
+            json!("interrupted"),
+            json!("fail"),
+            json!(["systolic", "temperature"])
+        )
+    );
+}
+
+/// 自動点呼でない点呼 (遠隔点呼で始めた業務前) は `PUT …/medical` で切り替えが起きず、体温が許容外なら安全判定で今どおり中断する
+#[tokio::test]
+async fn remote_started_session_temperature_off_still_interrupts() {
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "遠隔 一郎").await;
+    baseline(t, emp).await;
+    let id = sess(t, emp, "pre_operation", "遠隔点呼", "medical_pending", &[]).await;
+    let m = send(
+        &app,
+        "PUT",
+        &format!("/api/tenko/sessions/{id}/medical"),
+        t,
+        Some(json!({ "temperature": 37.5, "systolic": 120, "diastolic": 80 })),
+    )
+    .await
+    .json();
+    assert_eq!(
+        (
+            m["status"].clone(),
+            m["tenko_method"].clone(),
+            m["remote_escalation_reason"].clone()
+        ),
+        (
+            json!("self_declaration_pending"),
+            json!("遠隔点呼"),
+            Value::Null
+        )
+    );
+    assert!(events(&app).is_empty());
+    let s = send(
+        &app,
+        "PUT",
+        &format!("/api/tenko/sessions/{id}/self-declaration"),
+        t,
+        Some(json!({ "illness": false, "fatigue": false, "sleep_deprivation": false })),
+    )
+    .await
+    .json();
+    assert_eq!(
+        (
+            s["status"].clone(),
+            s["safety_judgment"]["failed_items"].clone()
+        ),
+        (json!("interrupted"), json!(["temperature"]))
+    );
 }
