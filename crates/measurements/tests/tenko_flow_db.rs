@@ -4418,7 +4418,7 @@ async fn stand_bp_ties_to_tenko() {
     let uri = |id: Uuid, step: &str| format!("/api/tenko/sessions/{id}/{step}");
 
     // 当日中 (要求の今 10/23 07:00 JST と同じ日付) の最新の測定台の血圧を写す。古い方 (20:00Z) は使わない。
-    // 150/90 は基準 120/80 ±10 を超えるので遠隔点呼へ切り替わる (安全判定は今までどおり)
+    // 150/90 は基準 120/80 ±10 を超えるので遠隔点呼へ切り替わる (切り替えた点呼は安全判定で血圧を理由に中断しない)
     let emp = employee(t, "測定台 一郎").await;
     baseline(t, emp).await;
     stand(emp, "2026-10-22T20:00:00Z").await;
@@ -4464,7 +4464,7 @@ async fn stand_bp_ties_to_tenko() {
         bp_at.map(|t| t.to_rfc3339()),
         Some("2026-10-22T21:45:00+00:00".to_owned())
     );
-    // 差と安全判定に血圧が入る (基準 120/80 ±10)
+    // 差に血圧が入る (基準 120/80 ±10)。許容外で遠隔点呼へ切り替えたので、安全判定は血圧で中断せず pass (差は残る)
     let decl = send(
         &app,
         "PUT",
@@ -4482,7 +4482,7 @@ async fn stand_bp_ties_to_tenko() {
             j["medical_diffs"]["systolic_diff"].clone(),
             j["medical_diffs"]["diastolic_diff"].clone(),
         ),
-        (json!("fail"), json!(["systolic"]), json!(30), json!(10))
+        (json!("pass"), json!([]), json!(30), json!(10))
     );
 
     // 血圧の有効時間を分にした社員は分で見る (30 分前より古い 21:00Z は使わない → 遠隔点呼)
