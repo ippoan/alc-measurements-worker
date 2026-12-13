@@ -4268,7 +4268,8 @@ async fn stand_bp_ties_to_tenko() {
         Some(json!({ "temperature": 36.5, "medical_measured_at": "2026-10-22T21:55:00Z" }));
     let uri = |id: Uuid, step: &str| format!("/api/tenko/sessions/{id}/{step}");
 
-    // 当日中 (要求の今 10/23 07:00 JST と同じ日付) の最新の測定台の血圧を写す。古い方 (20:00Z) は使わない
+    // 当日中 (要求の今 10/23 07:00 JST と同じ日付) の最新の測定台の血圧を写す。古い方 (20:00Z) は使わない。
+    // 150/90 は基準 120/80 ±10 を超えるので遠隔点呼へ切り替わる (安全判定は今までどおり)
     let emp = employee(t, "測定台 一郎").await;
     baseline(t, emp).await;
     stand(emp, "2026-10-22T20:00:00Z").await;
@@ -4288,7 +4289,7 @@ async fn stand_bp_ties_to_tenko() {
         ),
         (
             json!("self_declaration_pending"),
-            json!("自動点呼"),
+            json!("遠隔点呼"),
             json!(150),
             json!(90),
             json!(72),
@@ -4524,4 +4525,180 @@ async fn start_location_from_device_offices() {
     assert_eq!(start(Some("kiosk-none"), Value::Null).await, None);
     assert_eq!(start(Some("kiosk-alone"), Value::Null).await, None);
     assert_eq!(start(None, Value::Null).await, None);
+}
+
+/// 測定台の血圧を `at` の時刻で 1 件置く (完了した測定)。開発用の端末の測定は `is_dev` (dev の軸の RLS で本番と分かれる)
+async fn stand_at(t: Uuid, emp: Uuid, systolic: i32, diastolic: i32, at: &str) {
+    stand_on(t, emp, (systolic, diastolic), at, false).await;
+}
+
+async fn stand_on(t: Uuid, emp: Uuid, bp: (i32, i32), at: &str, is_dev: bool) {
+    admin()
+        .await
+        .execute(
+            &format!(
+                "INSERT INTO alc_api.measurements (tenant_id, employee_id, status, systolic, diastolic, pulse, medical_measured_at, is_dev) \
+                 VALUES ($1, $2, 'completed', $3, $4, 70, '{at}', $5)"
+            ),
+            &[&t, &emp, &bp.0, &bp.1, &is_dev],
+        )
+        .await
+        .unwrap();
+}
+
+/// `GET /tenko/sessions/{id}` は業務前の `medical_pending` のときだけ、結ぶ予定の測定台の血圧を `stand_bp` で返す
+/// (`PUT …/medical` が写すものと同じ条件。有効時間を過ぎた・無ければ null)。他の status・業務後では欄を出さない
+/// (Refs ippoan/alc-app#987)
+#[tokio::test]
+async fn get_shows_stand_bp_preview() {
+    let app = app().await;
+    let t = tenant().await;
+    let get = |id: Uuid| {
+        let app = &app;
+        async move {
+            send(app, "GET", &format!("/api/tenko/sessions/{id}"), t, None)
+                .await
+                .json()
+        }
+    };
+
+    // 基準値の内 (125/85。基準 120/80 ±10)
+    let emp = employee(t, "予告 一郎").await;
+    baseline(t, emp).await;
+    stand_at(t, emp, 125, 85, "2026-10-22T21:45:00Z").await;
+    let id = sess(t, emp, "pre_operation", "自動点呼", "medical_pending", &[]).await;
+    let g = get(id).await;
+    assert_eq!(
+        g["stand_bp"],
+        json!({ "systolic": 125, "diastolic": 85, "pulse": 70, "measured_at": "2026-10-22T21:45:00Z", "over": false })
+    );
+    assert_eq!(g["id"], json!(id.to_string()));
+
+    // 基準値を超える (150/90) なら over
+    let high = employee(t, "予告 二郎").await;
+    baseline(t, high).await;
+    stand_at(t, high, 150, 90, "2026-10-22T21:45:00Z").await;
+    let id = sess(t, high, "pre_operation", "自動点呼", "medical_pending", &[]).await;
+    assert_eq!(get(id).await["stand_bp"]["over"], json!(true));
+
+    // 基準値の行が無ければ既定の基準値は使わず over は false
+    let nobase = employee(t, "予告 三郎").await;
+    stand_at(t, nobase, 180, 110, "2026-10-22T21:45:00Z").await;
+    let id = sess(
+        t,
+        nobase,
+        "pre_operation",
+        "自動点呼",
+        "medical_pending",
+        &[],
+    )
+    .await;
+    assert_eq!(get(id).await["stand_bp"]["over"], json!(false));
+
+    // 有効時間を過ぎた (前日 = 10/22 23:00 JST) 血圧だけなら null
+    let old = employee(t, "予告 四郎").await;
+    stand_at(t, old, 125, 85, "2026-10-22T14:00:00Z").await;
+    let id = sess(t, old, "pre_operation", "自動点呼", "medical_pending", &[]).await;
+    let g = get(id).await;
+    assert_eq!(
+        (
+            g.as_object().unwrap().contains_key("stand_bp"),
+            g["stand_bp"].clone()
+        ),
+        (true, Value::Null)
+    );
+
+    // 他の status・業務後では欄が無い
+    for (tenko_type, status) in [
+        ("pre_operation", "self_declaration_pending"),
+        ("post_operation", "medical_pending"),
+    ] {
+        let id = sess(t, emp, tenko_type, "自動点呼", status, &[]).await;
+        assert!(!get(id).await.as_object().unwrap().contains_key("stand_bp"));
+    }
+}
+
+/// 結んだ血圧が基準値の許容幅を超えた自動点呼は `PUT …/medical` で遠隔点呼へ切り替える (理由 `BP_OVER_TOLERANCE_REASON`)。
+/// 開発用の端末でも切り替える (血圧が無いときと違う)。本文の血圧も同じ判定。許容幅ちょうどは切り替えない
+#[tokio::test]
+async fn stand_bp_over_tolerance_escalates() {
+    let app = app().await;
+    let t = tenant().await;
+    let medical =
+        Some(json!({ "temperature": 36.5, "medical_measured_at": "2026-10-22T21:55:00Z" }));
+    let put = |id: Uuid, h: &'static [(&'static str, &'static str)], body: Option<Value>| {
+        let app = &app;
+        async move {
+            send_h(
+                app,
+                "PUT",
+                &format!("/api/tenko/sessions/{id}/medical"),
+                t,
+                h,
+                body,
+            )
+            .await
+            .json()
+        }
+    };
+    let method = |m: &Value| {
+        (
+            m["status"].clone(),
+            m["tenko_method"].clone(),
+            m["remote_escalation_reason"].clone(),
+        )
+    };
+    let over = (
+        json!("self_declaration_pending"),
+        json!("遠隔点呼"),
+        json!("血圧が平時の値の許容幅を超えている"),
+    );
+    let kept = (
+        json!("self_declaration_pending"),
+        json!("自動点呼"),
+        Value::Null,
+    );
+
+    // 測定台の血圧が基準 (120/80 ±10) を超える → 遠隔点呼
+    let emp = employee(t, "許容 一郎").await;
+    baseline(t, emp).await;
+    stand_at(t, emp, 140, 80, "2026-10-22T21:45:00Z").await;
+    let id = sess(t, emp, "pre_operation", "自動点呼", "medical_pending", &[]).await;
+    let m = put(id, &[], medical.clone()).await;
+    assert_eq!(method(&m), over);
+    assert!(m["escalated_to_remote_at"].is_string());
+
+    // 開発用の端末でも切り替える (dev の測定台の血圧を結ぶ)
+    stand_on(t, emp, (140, 80), "2026-10-22T21:45:00Z", true).await;
+    let id = sess(
+        t,
+        emp,
+        "pre_operation",
+        "自動点呼",
+        "medical_pending",
+        &[("is_dev", "true")],
+    )
+    .await;
+    let m = put(id, &[("X-Device-Dev", "1")], medical.clone()).await;
+    assert_eq!(method(&m), over);
+
+    // 本文の血圧も同じ判定 (最低が 91 = 基準 80 + 11)
+    let id = sess(t, emp, "pre_operation", "自動点呼", "medical_pending", &[]).await;
+    let body = Some(json!({ "temperature": 36.5, "systolic": 120, "diastolic": 91 }));
+    assert_eq!(method(&put(id, &[], body).await), over);
+
+    // 自動点呼でない点呼は切り替えない
+    let id = sess(t, emp, "pre_operation", "通常点呼", "medical_pending", &[]).await;
+    assert_eq!(
+        put(id, &[], medical.clone()).await["tenko_method"],
+        json!("通常点呼")
+    );
+
+    // 許容幅ちょうど (130/90) は切り替えない
+    let edge = employee(t, "許容 二郎").await;
+    baseline(t, edge).await;
+    stand_at(t, edge, 130, 90, "2026-10-22T21:45:00Z").await;
+    let id = sess(t, edge, "pre_operation", "自動点呼", "medical_pending", &[]).await;
+    let m = put(id, &[], medical.clone()).await;
+    assert_eq!((method(&m), m["systolic"].clone()), (kept, json!(130)));
 }

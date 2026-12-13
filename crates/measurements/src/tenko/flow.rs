@@ -13,7 +13,9 @@
 //!   直前へ進める段は未測定のアルコールで有効時間を過ぎていれば `medical_pending` へ戻す)、`self-resume` は運行管理者が再開した
 //!   点呼を 1 回だけ受け (運転者が自分で止めた点呼は 400 `manager_resume_required`。再開の時刻・理由は上書きしない)、`resume` は再開した運行管理者の氏名 (`resumed_by_name`)、`cancel` は代替措置
 //! - 血圧は測定台で測る: `PUT …/medical` は本文に血圧が無ければ、血圧の有効時間内の最新の血圧を点呼の測定に写す。無ければ
-//!   自動点呼は遠隔点呼として続ける (dev 端末は切り替えない)
+//!   自動点呼は遠隔点呼として続ける (dev 端末は切り替えない)。結んだ血圧が平時の値 (基準値) の許容幅を超えた自動点呼も
+//!   遠隔点呼へ切り替える (dev 端末でも切り替える。切り替えた後の安全判定は今までどおり)。`GET /tenko/sessions/{id}` は
+//!   業務前の `medical_pending` のときだけ、結ぶ予定の血圧 `stand_bp` ([`StandBpPreview`] か null) を足して返す
 //! - 有効時間は体温と血圧で別 (alc-migrations 222): 体温は `measurement_validity_minutes` (分、既定 30)、血圧は
 //!   `bp_validity_minutes` (NULL = 当日中 = 日本時間の同じ日付。[`BpValidity`])。時刻も別々に持つ: 体温は測定の
 //!   `medical_measured_at`、写した血圧は `bp_measured_at` (古い行は NULL で `medical_measured_at` に落とす)
@@ -76,6 +78,9 @@ pub const REMOTE: &str = "遠隔点呼";
 
 /// 有効な測定台の血圧が無い自動点呼を遠隔点呼へ切り替えた理由 (`remote_escalation_reason`)
 pub const STAND_BP_MISSING_REASON: &str = "測定台の血圧が無い (または有効時間を過ぎた)";
+
+/// 結んだ血圧が平時の値 (基準値) の許容幅を超えた自動点呼を遠隔点呼へ切り替えた理由 (`remote_escalation_reason`)
+pub const BP_OVER_TOLERANCE_REASON: &str = "血圧が平時の値の許容幅を超えている";
 
 /// 業務前の自動点呼に必要な血圧の記録の日数 (東京の日付の異なり数)。満たないと遠隔点呼へ切り替える
 pub const BP_HISTORY_DAYS_REQUIRED: i64 = 10;
@@ -644,6 +649,27 @@ pub fn stand_bp(r: &Row) -> StandBp {
     }
 }
 
+/// 点呼に結ぶ予定の測定台の血圧 (`GET /tenko/sessions/{id}` の `stand_bp`)。`over` は基準値の許容幅を超えているか
+/// (基準値の行が無ければ false)
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StandBpPreview {
+    pub systolic: i32,
+    pub diastolic: i32,
+    pub pulse: Option<i32>,
+    pub measured_at: DateTime<Utc>,
+    pub over: bool,
+}
+
+/// `GET /tenko/sessions/{id}` の応答。点呼の欄はそのまま (`TenkoSession` は記録の hash の元なので欄を足さない)、
+/// 業務前の `medical_pending` のときだけ `stand_bp` を足す (それ以外は欄を出さない)
+#[derive(Debug, Serialize)]
+pub struct SessionWithStandBp {
+    #[serde(flatten)]
+    pub session: TenkoSession,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stand_bp: Option<Option<StandBpPreview>>,
+}
+
 /// 体温 (と分で決めた血圧) の測定が有効時間を過ぎているか
 pub fn medical_expired(
     measured_at: DateTime<Utc>,
@@ -809,6 +835,8 @@ pub fn beyond_prod_manager(prod_manager: bool, session: &TenkoSession) -> bool {
 pub enum Flow {
     /// セッションを返す。webhook があれば応答の後に渡す (行は大きいので箱に入れる)
     Session(Box<TenkoSession>, Option<Event>),
+    /// 1 件取得の応答 (結ぶ予定の血圧を足す。webhook は無い)
+    Got(Box<SessionWithStandBp>),
     /// 本文の無い status (rust の `StatusCode` だけの失敗)
     Status(StatusCode),
     /// 理由付きの失敗 (rust の `ApiError`。本文は `{"error","message"}` か `{"error"}`)
@@ -885,6 +913,79 @@ pub async fn validity(
                 bp: BpValidity::from_column(r.get(1)),
             },
         ))
+}
+
+/// 点呼に結ぶ測定台の血圧: 最新の血圧 ([`sql::LATEST_BP`]) のうち、血圧の有効時間 ([`BpValidity`]) 内のもの
+async fn latest_stand_bp(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+    bp_validity: BpValidity,
+    now: DateTime<Utc>,
+) -> Result<Option<StandBp>, Error> {
+    Ok(tx
+        .query_typed_opt(
+            sql::LATEST_BP,
+            &[(&tenant_id, Type::UUID), (&employee_id, Type::UUID)],
+        )
+        .await?
+        .map(|r| stand_bp(&r))
+        .filter(|b| !bp_validity.expired(b.measured_at, now)))
+}
+
+/// 血圧が社員の基準値の許容幅を超えているか ([`crate::bp::Baseline::is_off`] と同じ判定。端ちょうどは超えていない)。
+/// 基準値の行が無ければ false (既定の基準値は使わない)
+async fn bp_over_tolerance(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+    systolic: Option<i32>,
+    diastolic: Option<i32>,
+) -> Result<bool, Error> {
+    Ok(tx
+        .query_typed_opt(
+            sql::BASELINE,
+            &[(&tenant_id, Type::UUID), (&employee_id, Type::UUID)],
+        )
+        .await?
+        .map(|r| baseline(&r))
+        .is_some_and(|b| {
+            crate::bp::Baseline {
+                systolic: b.baseline_systolic,
+                diastolic: b.baseline_diastolic,
+                systolic_tolerance: b.systolic_tolerance,
+                diastolic_tolerance: b.diastolic_tolerance,
+            }
+            .is_off(systolic, diastolic)
+        }))
+}
+
+/// 点呼に結ぶ予定の血圧 (`PUT …/medical` が本文に血圧が無いときに写すものと同じ)。無い・有効時間を過ぎたなら `None`
+pub async fn stand_bp_preview(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<Option<StandBpPreview>, Error> {
+    let v = validity(tx, tenant_id, employee_id).await?;
+    let Some(b) = latest_stand_bp(tx, tenant_id, employee_id, v.bp, now).await? else {
+        return Ok(None);
+    };
+    let over = bp_over_tolerance(
+        tx,
+        tenant_id,
+        employee_id,
+        Some(b.systolic),
+        Some(b.diastolic),
+    )
+    .await?;
+    Ok(Some(StandBpPreview {
+        systolic: b.systolic,
+        diastolic: b.diastolic,
+        pulse: b.pulse,
+        measured_at: b.measured_at,
+        over,
+    }))
 }
 
 /// アルコール未測定で、記録済みの体温 (分) か血圧 ([`BpValidity`]。血圧の時刻で見る) の測定が有効時間を過ぎていれば、状態を `medical_pending` へ戻す
@@ -1002,6 +1103,7 @@ where
             let fire = PendingFire::new(&state, tenant_id, dev, event.into_iter().collect());
             (fire.map(Extension), Json(s)).into_response()
         }
+        Ok(Flow::Got(s)) => Json(s).into_response(),
         Ok(Flow::Status(code)) => code.into_response(),
         Ok(Flow::Api(e)) => e.into_response(),
         Err(e) => {
@@ -1085,6 +1187,7 @@ async fn get_handler(
     Extension(dev): Extension<DeviceDevSlot>,
     Path(id): Path<Uuid>,
 ) -> Response {
+    let at = now(&state);
     run(
         state,
         tenant_id,
@@ -1096,10 +1199,21 @@ async fn get_handler(
                 let row = tx
                     .query_typed_opt(sql::GET, &[(&id, Type::UUID), (&tenant_id, Type::UUID)])
                     .await?;
-                Ok(match row.as_ref().map(TenkoSession::from_row) {
-                    Some(s) => Flow::Session(Box::new(s), None),
-                    None => StatusCode::NOT_FOUND.into(),
-                })
+                let Some(session) = row.as_ref().map(TenkoSession::from_row) else {
+                    return Ok(StatusCode::NOT_FOUND.into());
+                };
+                // 体温・血圧の段 (業務前) でだけ、結ぶ予定の血圧を見せる (キオスクが運転者に見せる)
+                let stand_bp = if session.tenko_type == "pre_operation"
+                    && session.status == "medical_pending"
+                {
+                    Some(stand_bp_preview(tx, tenant_id, session.employee_id, at).await?)
+                } else {
+                    None
+                };
+                Ok(Flow::Got(Box::new(SessionWithStandBp {
+                    session,
+                    stand_bp,
+                })))
             })
         },
     )
@@ -1359,14 +1473,7 @@ async fn medical_handler(
                 let mut bp_at: Option<DateTime<Utc>> = None;
                 let mut stand_missing = false;
                 if body.systolic.is_none() || body.diastolic.is_none() {
-                    let stand = tx
-                        .query_typed_opt(
-                            sql::LATEST_BP,
-                            &[(&tenant_id, Type::UUID), (&cur.employee_id, Type::UUID)],
-                        )
-                        .await?
-                        .map(|r| stand_bp(&r))
-                        .filter(|b| !v.bp.expired(b.measured_at, at));
+                    let stand = latest_stand_bp(tx, tenant_id, cur.employee_id, v.bp, at).await?;
                     match stand {
                         Some(b) => {
                             bp = (Some(b.systolic), Some(b.diastolic), body.pulse.or(b.pulse));
@@ -1376,8 +1483,19 @@ async fn medical_handler(
                     }
                 }
                 // 有効な測定台の血圧が無い自動点呼は、そのまま遠隔点呼として続ける (運行管理者が通話で確かめる。
-                // オーナー決定 2026-11-05)。dev 端末は切り替えない (10 日分のルールと同じ。キオスクが警告する)
-                let escalate = stand_missing && cur.tenko_method == AUTO && !dev_axis;
+                // オーナー決定 2026-11-05)。dev 端末は切り替えない (10 日分のルールと同じ。キオスクが警告する)。
+                // 結んだ血圧 (本文の値を含む) が基準値の許容幅を超えた自動点呼も遠隔点呼へ (dev 端末でも。デモで基準値を
+                // 変えて見せる。ユーザー決定 2026-12-13。Refs ippoan/alc-app#987)。切り替えた後の安全判定は今までどおり
+                let over = bp_over_tolerance(tx, tenant_id, cur.employee_id, bp.0, bp.1).await?;
+                let escalate = if cur.tenko_method != AUTO {
+                    None
+                } else if stand_missing && !dev_axis {
+                    Some(STAND_BP_MISSING_REASON)
+                } else if over {
+                    Some(BP_OVER_TOLERANCE_REASON)
+                } else {
+                    None
+                };
                 // 値の置き場の測定に先に書く (セッションの応答はその測定から読む)。測定を持たない古いセッションは、
                 // 開始の口と同じ started の測定を作って結ぶ
                 let mid: Uuid = match cur.measurement_id {
@@ -1429,10 +1547,10 @@ async fn medical_handler(
                     &[(&id, Type::UUID), (&tenant_id, Type::UUID)],
                 )
                 .await?;
-                if !escalate {
+                let Some(reason) = escalate else {
                     return Ok(Flow::Session(Box::new(s), None));
-                }
-                let reason = STAND_BP_MISSING_REASON.to_owned();
+                };
+                let reason = reason.to_owned();
                 let s = one(
                     tx,
                     sql::ESCALATE,
@@ -2324,6 +2442,24 @@ async fn vehicle_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stand_bp_preview_json_shape() {
+        // キオスク (alc-app) が読む形: 欄名と型を固定する
+        let p = StandBpPreview {
+            systolic: 130,
+            diastolic: 85,
+            pulse: None,
+            measured_at: DateTime::parse_from_rfc3339("2026-12-13T00:30:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            over: true,
+        };
+        assert_eq!(
+            serde_json::to_value(&p).unwrap(),
+            json!({ "systolic": 130, "diastolic": 85, "pulse": null, "measured_at": "2026-12-13T00:30:00Z", "over": true })
+        );
+    }
 
     #[test]
     fn identity_method_keeps_only_known() {
