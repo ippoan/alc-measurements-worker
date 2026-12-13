@@ -2677,6 +2677,101 @@ async fn alcohol_detected_from_the_measurement() {
     assert_eq!(p.status, 409);
 }
 
+/// 機器が `normal` と返しても値が 0 より上なら検知: 自動点呼・遠隔点呼、業務前・業務後とも中止で閉じ、記録と webhook を作る
+/// (2026-12-14: FC-1200 が 0.19 mg/L を normal と返し、点呼が完了で閉じた)。値が 0 なら今までどおり進む
+#[tokio::test]
+async fn normal_result_with_alcohol_value_is_detected() {
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "微量 四郎").await;
+    // (種別, 点呼方法, 値, 期待する状態, 中止理由)
+    let cases = [
+        (
+            "pre_operation",
+            "自動点呼",
+            0.19,
+            "cancelled",
+            json!("アルコール検知"),
+        ),
+        (
+            "post_operation",
+            "自動点呼",
+            0.19,
+            "cancelled",
+            json!("アルコール検知"),
+        ),
+        (
+            "pre_operation",
+            "遠隔点呼",
+            0.19,
+            "cancelled",
+            json!("アルコール検知"),
+        ),
+        (
+            "post_operation",
+            "遠隔点呼",
+            0.01,
+            "cancelled",
+            json!("アルコール検知"),
+        ),
+        (
+            "pre_operation",
+            "自動点呼",
+            0.0,
+            "instruction_pending",
+            Value::Null,
+        ),
+        (
+            "post_operation",
+            "遠隔点呼",
+            0.0,
+            "report_pending",
+            Value::Null,
+        ),
+    ];
+    let mut got = vec![];
+    let mut want = vec![];
+    for (tenko_type, method, value, status, reason) in cases {
+        let sid = sess(t, emp, tenko_type, method, "identity_verified", &[]).await;
+        let m = support::start_measurement(&app, t, emp).await;
+        let mut body = support::completed_body("normal", "2026-12-14T00:00:00Z", false, None, None);
+        body["alcohol_value"] = json!(value);
+        body["tenko_session_id"] = json!(sid);
+        let r = support::put_measurement_ok(&app, t, &m, &body).await;
+        let s = &r["tenko_session"];
+        let detected = status == "cancelled";
+        let ev: Vec<_> = events(&app)
+            .into_iter()
+            .map(|(kind, p)| {
+                (
+                    kind,
+                    p["data"]["alcohol_result"].clone(),
+                    p["data"]["alcohol_value"].clone(),
+                )
+            })
+            .collect();
+        got.push((
+            s["status"].clone(),
+            s["cancel_reason"].clone(),
+            s["alcohol_result"].clone(),
+            records(sid).await.len(),
+            ev,
+        ));
+        want.push((
+            json!(status),
+            reason,
+            json!("normal"),
+            usize::from(detected),
+            if detected {
+                vec![("alcohol_detected".to_owned(), json!("normal"), json!(value))]
+            } else {
+                vec![]
+            },
+        ));
+    }
+    assert_eq!(got, want);
+}
+
 /// 段を進めるのに失敗しても測定の保存は残す。webhook の渡し先が無い・断る・届かないときはログ 1 行
 #[tokio::test]
 async fn alcohol_failures_keep_the_measurement() {

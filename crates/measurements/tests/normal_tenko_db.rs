@@ -122,6 +122,84 @@ async fn test_normal_measurement_over_is_cancelled() {
 }
 
 #[tokio::test]
+async fn test_normal_result_with_alcohol_value_is_cancelled() {
+    // 機器が normal / pass と返しても値が 0 より上ならアルコール検知で中止 (通常点呼・IT点呼とも)。0 なら今までどおり
+    let app = app().await;
+    let tenant = tenant().await;
+    let emp = employee(tenant, "運行者", "NT5").await;
+
+    // (結果, 値, 点呼方法, 期待する状態, 中止理由)
+    let cases = [
+        (
+            "normal",
+            0.19,
+            "通常点呼",
+            "cancelled",
+            Some("アルコール検知"),
+        ),
+        (
+            "pass",
+            0.01,
+            "通常点呼",
+            "cancelled",
+            Some("アルコール検知"),
+        ),
+        (
+            "normal",
+            0.19,
+            "IT点呼",
+            "cancelled",
+            Some("アルコール検知"),
+        ),
+        ("normal", 0.0, "通常点呼", "completed", None),
+    ];
+    let mut got = vec![];
+    for (i, (result, value, method, _, _)) in cases.iter().enumerate() {
+        let m_id = start_measurement(&app, tenant, emp).await;
+        let mut body = completed_body(
+            result,
+            &format!("2026-12-14T0{i}:00:00Z"),
+            true,
+            None,
+            Some(method),
+        );
+        body["alcohol_value"] = serde_json::json!(value);
+        put_measurement_ok(&app, tenant, &m_id, &body).await;
+        let s = sessions_for_measurement(tenant, &m_id).await;
+        got.push((s.len(), s[0].1.clone(), s[0].2.clone()));
+    }
+    let want: Vec<_> = cases
+        .iter()
+        .map(|(_, _, _, st, r)| (1, st.to_string(), r.map(str::to_owned)))
+        .collect();
+    assert_eq!(got, want);
+    // 中止の 3 件と完了の 1 件はどれも記録を書く。機器の結果は書き換えない
+    assert_eq!(counts_any_method(tenant).await, (4, 4));
+    let results: Vec<Option<String>> = admin()
+        .await
+        .query(
+            "SELECT alcohol_result FROM alc_api.tenko_records
+             WHERE tenant_id = $1 ORDER BY alcohol_result",
+            &[&tenant],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    let normal = Some("normal".to_owned());
+    assert_eq!(
+        results,
+        vec![
+            normal.clone(),
+            normal.clone(),
+            normal,
+            Some("pass".to_owned())
+        ]
+    );
+}
+
+#[tokio::test]
 async fn test_normal_measurement_error_result_is_not_recorded() {
     // 結果が error の測定は保存だけされ、記録は作らない
     let app = app().await;
