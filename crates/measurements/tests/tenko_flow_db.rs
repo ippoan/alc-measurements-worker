@@ -220,6 +220,55 @@ async fn identity_events(
         .collect()
 }
 
+/// 再開の記録 (alc-migrations 255): (kind, reason, resumed_by_user_id, resumed_by_name, identity_method, resume_to, is_dev) を時刻の順に
+type ResumeEvent = (
+    String,
+    Option<String>,
+    Option<Uuid>,
+    Option<String>,
+    Option<String>,
+    String,
+    bool,
+);
+
+async fn resume_events(session: Uuid) -> Vec<ResumeEvent> {
+    admin()
+        .await
+        .query(
+            "SELECT kind, reason, resumed_by_user_id, resumed_by_name, identity_method, resume_to, is_dev \
+             FROM alc_api.tenko_resume_events WHERE session_id = $1 ORDER BY created_at",
+            &[&session],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r.get(0),
+                r.get(1),
+                r.get(2),
+                r.get(3),
+                r.get(4),
+                r.get(5),
+                r.get(6),
+            )
+        })
+        .collect()
+}
+
+/// 運行管理者の再開の記録の期待値 (本番の軸)
+fn manager_event(reason: &str, by: Option<&str>, name: &str, to: &str) -> ResumeEvent {
+    (
+        "manager".to_owned(),
+        Some(reason.to_owned()),
+        by.map(|u| u.parse().unwrap()),
+        Some(name.to_owned()),
+        None,
+        to.to_owned(),
+        false,
+    )
+}
+
 async fn records(session: Uuid) -> Vec<(String, String, Value, String)> {
     admin()
         .await
@@ -807,6 +856,14 @@ async fn safety_judgment_interrupt_resume_and_cancel() {
         (r["status"].clone(), r["resumed_by_user_id"].clone()),
         (json!("daily_inspection_pending"), json!(ADMIN_USER))
     );
+    // 再開のたびに 1 行 (氏名は省略時にログインのメール)
+    let one_event = vec![manager_event(
+        "確認済み",
+        Some(ADMIN_USER),
+        "admin@example.invalid",
+        "daily_inspection_pending",
+    )];
+    assert_eq!(resume_events(id).await, one_event);
     assert_eq!(
         send_h(
             &app,
@@ -820,6 +877,8 @@ async fn safety_judgment_interrupt_resume_and_cancel() {
         .status,
         400
     );
+    // 断った再開は書かない
+    assert_eq!(resume_events(id).await, one_event);
     let gone = format!("/api/tenko/sessions/{}/resume", Uuid::new_v4());
     assert_eq!(
         send_h(
@@ -3015,6 +3074,10 @@ async fn manager_key_cancel_interrupt_resume_scope() {
         .await
         .json();
     assert_eq!(r["status"], "daily_inspection_pending");
+    // 開発用の端末の再開は開発用の軸の記録 (席の鍵なので再開した利用者は NULL)
+    let mut want = manager_event("席から", None, "席 管理者", "daily_inspection_pending");
+    want.6 = true;
+    assert_eq!(resume_events(auto).await, vec![want]);
 }
 
 /// 業務前 八: 体温・血圧の測定の有効時間 (社員の基準値。体温は無ければ 30 分、血圧は無ければ当日中)。過ぎた値は受けず、
@@ -3101,6 +3164,8 @@ async fn medical_validity_window() {
         let r = send_h(&app, "POST", &resume(id), t, &admin_headers(), body.clone()).await;
         assert_eq!(r.json()["status"], want);
         assert_eq!(session_status(id).await, want);
+        // 記録の再開先は測り直しへ戻した後の status (応答と同じ)
+        assert_eq!(resume_events(id).await[0].5, want);
     }
     // 血圧は血圧の時刻で見る (alc-migrations 222): 体温が新しくても、写した血圧が前日 (日本時間) なら測り直し。
     // 同じ日なら従来の再開先 (体温の 30 分を過ぎた 20:00Z でも血圧は当日中で有効)
@@ -3338,6 +3403,54 @@ async fn resume_name_alternative_measure_and_self_resume_after_manager() {
         .await
         .unwrap();
     assert_eq!(after.get::<_, String>(0), before.get::<_, String>(0));
+    // 再開の記録は運行管理者の再開とキオスクの自己再開で 1 行ずつ (自己再開は本人確認の方法を写し、利用者・氏名は空)
+    let manager_row = manager_event(
+        "確認",
+        Some(ADMIN_USER),
+        "運行 太郎",
+        "daily_inspection_pending",
+    );
+    let self_row: ResumeEvent = (
+        "self".to_owned(),
+        Some("キオスクから".to_owned()),
+        None,
+        None,
+        Some("vein".to_owned()),
+        "daily_inspection_pending".to_owned(),
+        false,
+    );
+    assert_eq!(
+        resume_events(id2).await,
+        vec![manager_row.clone(), self_row.clone()]
+    );
+    // もう一度中断して再開すると行が増え、前の再開は残る
+    let i = send(
+        &app,
+        "POST",
+        &format!("/api/tenko/sessions/{id2}/interrupt"),
+        t,
+        Some(json!({ "reason": "再び体調" })),
+    )
+    .await;
+    assert_eq!(i.json()["status"], "interrupted");
+    let r = send_h(
+        &app,
+        "POST",
+        &resume(id2),
+        t,
+        &key,
+        Some(json!({ "reason": "再確認", "resumed_by_name": "運行 次郎" })),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        resume_events(id2).await,
+        vec![
+            manager_row,
+            self_row,
+            manager_event("再確認", None, "運行 次郎", "daily_inspection_pending"),
+        ]
+    );
 
     // 代替措置: 取り消しの本文に付き、記録 (record_data) にも入る。無ければ NULL
     let c1 = sess(t, emp, "pre_operation", "自動点呼", "medical_pending", &[]).await;

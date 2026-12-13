@@ -12,6 +12,8 @@
 //!   測定の有効時間 (社員の基準値。`PUT …/medical` は過ぎた測定を 400 `measurement_expired`、再開・自己再開・アルコールの段の
 //!   直前へ進める段は未測定のアルコールで有効時間を過ぎていれば `medical_pending` へ戻す)、`self-resume` は運行管理者が再開した
 //!   点呼を 1 回だけ受け (運転者が自分で止めた点呼は 400 `manager_resume_required`。再開の時刻・理由は上書きしない)、`resume` は再開した運行管理者の氏名 (`resumed_by_name`)、`cancel` は代替措置
+//! - 再開 (`resume`・`self-resume`) のたびに `tenko_resume_events` (alc-migrations 255) へ 1 行 (同じ transaction。書けなければ
+//!   再開ごと失敗。`resume_to` は有効時間切れで戻した後の、応答で返す status)
 //! - 血圧は測定台で測る: `PUT …/medical` は本文に血圧が無ければ、血圧の有効時間内の最新の血圧を点呼の測定に写す。無ければ
 //!   自動点呼は遠隔点呼として続ける (dev 端末は切り替えない)。結んだ血圧か体温が平時の値 (基準値) の許容幅を超えた自動点呼も
 //!   遠隔点呼へ切り替え、`tenko_escalated` を渡す (dev 端末でも切り替える。切り替えた後の安全判定は体温・血圧では中断しない)。
@@ -386,6 +388,13 @@ pub mod sql {
     pub const INSERT_IDENTITY_EVENT: &str = "INSERT INTO alc_api.tenko_identity_events \
          (tenant_id, session_id, employee_id, phase, method, device_id, face_photo_url) \
          VALUES ($1, $2, $3, $4, $5, $6, $7)";
+
+    /// 再開 1 回 = 1 行の記録 (alc-migrations 255。認定要件 12。追記だけの表)。`is_dev`・`created_at` は既定値に任せる。
+    /// $1 tenant_id / $2 session_id / $3 kind (`manager` / `self`) / $4 reason / $5 再開した利用者 /
+    /// $6 再開した運行管理者の氏名 / $7 本人確認の方法 / $8 再開後の status
+    pub const INSERT_RESUME_EVENT: &str = "INSERT INTO alc_api.tenko_resume_events \
+         (tenant_id, session_id, kind, reason, resumed_by_user_id, resumed_by_name, identity_method, resume_to) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)";
 
     pub const SET_CONSUMED_BY: &str =
         "UPDATE alc_api.tenko_schedules SET consumed_by_session_id = $1 \
@@ -2237,6 +2246,7 @@ async fn interrupt_handler(
     .await
 }
 
+/// 運行管理者の再開。再開のたびに `tenko_resume_events` へ 1 行 (kind = `manager`)
 async fn resume_handler(
     State(state): State<AppState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
@@ -2298,6 +2308,19 @@ async fn resume_handler(
                 .await?;
                 // 再開先がアルコールの段の前で、測定が有効時間を過ぎていれば体温・血圧の測り直しから
                 let s = back_to_medical_if_expired(tx, s, at).await?;
+                // 再開のたびに 1 行 (書けなければ再開ごと戻す)
+                insert_resume_event(
+                    tx,
+                    &s,
+                    ResumeEvent {
+                        kind: "manager",
+                        reason: &body.reason,
+                        by,
+                        by_name: Some(by_name.as_str()),
+                        identity_method: None,
+                    },
+                )
+                .await?;
                 Ok(Flow::Session(Box::new(s), None))
             })
         },
@@ -2335,6 +2358,39 @@ async fn insert_identity_event(
     Ok(())
 }
 
+/// 再開 1 回の記録の中身 ([`sql::INSERT_RESUME_EVENT`])
+struct ResumeEvent<'a> {
+    kind: &'a str,
+    reason: &'a str,
+    by: Option<Uuid>,
+    by_name: Option<&'a str>,
+    identity_method: Option<&'a str>,
+}
+
+/// 再開を 1 行記録する。`resume_to` は応答で返すセッションの status (有効時間切れで `medical_pending` へ戻した後の値)
+async fn insert_resume_event(
+    tx: &TenantTx<'_>,
+    s: &TenkoSession,
+    e: ResumeEvent<'_>,
+) -> Result<(), tokio_postgres::Error> {
+    tx.execute_typed(
+        sql::INSERT_RESUME_EVENT,
+        &[
+            (&s.tenant_id, Type::UUID),
+            (&s.id, Type::UUID),
+            (&e.kind, Type::TEXT),
+            (&e.reason, Type::TEXT),
+            (&e.by, Type::UUID),
+            (&e.by_name, Type::TEXT),
+            (&e.identity_method, Type::TEXT),
+            (&s.status, Type::TEXT),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+/// キオスクの本人確認つきの再開。再開のたびに `tenko_resume_events` へ 1 行 (kind = `self`)
 async fn self_resume_handler(
     State(state): State<AppState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
@@ -2425,6 +2481,20 @@ async fn self_resume_handler(
                 .await?;
                 // 測定が有効時間を過ぎていれば体温・血圧の測り直しから
                 let s = back_to_medical_if_expired(tx, s, at).await?;
+                // 再開のたびに 1 行 (書けなければ再開ごと戻す)。本人確認は上の tenko_identity_events にも残るが、
+                // こちらは再開という出来事の記録として方法を写す (重ね書きは意図どおり)
+                insert_resume_event(
+                    tx,
+                    &s,
+                    ResumeEvent {
+                        kind: "self",
+                        reason: &reason,
+                        by: None,
+                        by_name: None,
+                        identity_method: Some(identity.method.as_str()),
+                    },
+                )
+                .await?;
                 Ok(Flow::Session(Box::new(s), None))
             })
         },
