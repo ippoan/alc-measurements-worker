@@ -110,7 +110,7 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
 - **点呼セッション・点呼記録を書く worker はここだけ** (Refs ippoan/rust-alc-api#680。`/api/tenko/sessions*` は ippoan/alc-tenko-worker から移した)。
   規則 (`TenkoSession`・`SESSION_COLUMNS`・`status_for_result`・`record_payload`・`write_record`・`in_savepoint`) は `tenko/record.rs` の 1 か所。
   アルコールの閉じ方 (`status_for_result(result, value)`) は rust より厳しい: `fail`/`over` に加え、`pass`/`normal` でも値が 0 より上なら中止 (中止理由「アルコール検知」。
-  自動・遠隔・通常・IT点呼、業務前・業務後とも)。値の判定は `tenko::record::alcohol_detected` (検知メールの `should_alert` と同じ `> 0.0`、NaN は検知にしない)。機器の `alcohol_result` は書き換えない。
+  自動・遠隔・通常・IT点呼、業務前・業務後とも)。値の判定は `tenko::record::alcohol_detected` (`> 0.0`、NaN は検知にしない。検知メールの `alert::should_alert` もこれを使う)。機器の `alcohol_result` は書き換えない。
   通常点呼・IT点呼 = `tenko/normal.rs`、自動点呼・遠隔点呼の段 = `tenko/flow.rs`、アルコールの段 = `tenko/alcohol.rs`、判定 = `tenko/judgment.rs`。
   record_data・record_hash の作り方を変えない。serde_json に `preserve_order` を付けない (record_data の key の順 = hash が変わる)。
 - 自己点検表の不足 (alc-migrations 204): 点呼セッションに `vehicle_number`・`vehicle_number_source` (carins/schedule/manual)・`resumed_by_name`・

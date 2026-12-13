@@ -295,7 +295,7 @@ pub async fn in_savepoint<T>(
 }
 
 /// アルコールの値が「検知」か: 0 より上なら true (無し・0 以下・NaN は false)。
-/// 検知メールの `alert::should_alert` と同じ「`> 0.0`」
+/// 検知メール ([`crate::alert::should_alert`]) もこれを使う (判定は 1 か所)
 pub fn alcohol_detected(value: Option<f64>) -> bool {
     value.is_some_and(|v| v > 0.0)
 }
