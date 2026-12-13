@@ -132,6 +132,8 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
   要件 18。Refs ippoan/alc-app#724)。録画 (`video_url`) は完了の口で見ない (端末に残り、後から届けばよい)。
 - `self-resume` は本文の `identity` (`employee_id` と `method` = `vein` / `face`) が要り、無ければ 400 `identity_required`、点呼の乗務員と
   違えば 403 `identity_mismatch` (業務前 十三)。方法は `resume_identity_method` (alc-migrations 209) に残す。
+  再開 (`resume`・`self-resume`) のたびに `tenko_resume_events` (alc-migrations 255。追記だけ) へ同じ transaction で 1 行 (`sql::INSERT_RESUME_EVENT`。
+  kind = `manager`/`self`、`resume_to` は有効時間切れで `medical_pending` へ戻した後の応答の status。書けなければ再開ごと失敗。認定要件 12)。
 - アルコールの段は測定の保存 (`PUT /measurements/{id}` の `tenko_session_id`) で**測定の行の値から**進める。アルコールの結果を本文で受ける
   段の口 (`PUT …/alcohol`) は消した (足し直さない)。
 - 遠隔点呼 (最後の段) と IT点呼 (測定の保存・確定の口) は、完了する結果でも `judgment_pending` (alc-migrations 195) で作り、記録は判定で書く。
