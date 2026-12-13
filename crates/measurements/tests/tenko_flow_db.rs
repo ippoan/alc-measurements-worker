@@ -2934,8 +2934,8 @@ async fn remote_judgment_pending_can_be_cancelled_by_driver() {
     assert_eq!(got.status, 400);
 }
 
-/// 運行管理者の点呼の一覧から送る取り消し・中断・再開 (運行管理者の鍵)。範囲は判定と同じ: 開発用の席の鍵はどの点呼も、
-/// 本番の席の鍵は IT点呼 だけ (2026-11-02 ユーザー決定)。再開を送った人の列は席の鍵では NULL のまま
+/// 運行管理者の点呼の一覧から送る取り消し・中断・再開 (運行管理者の鍵)。本番の席の鍵も開発用の席の鍵も、どの点呼方法
+/// (遠隔・自動・IT点呼) でも通る (2026-12-14 ユーザー決定。範囲を絞るのは判定だけ)。再開を送った人の列は席の鍵では NULL のまま
 #[tokio::test]
 async fn manager_key_cancel_interrupt_resume_scope() {
     let app = app().await;
@@ -2949,26 +2949,29 @@ async fn manager_key_cancel_interrupt_resume_scope() {
     let u = |id: Uuid, step: &str| format!("/api/tenko/sessions/{id}/{step}");
     let reason = || Some(json!({ "reason": "席から", "resumed_by_name": "席 管理者" }));
 
-    // 本番の席の鍵: IT点呼 でない点呼には触れない (403。行は変わらない)
-    let remote = sess(t, emp, "pre_operation", "遠隔点呼", "medical_pending", &[]).await;
-    for step in ["cancel", "interrupt"] {
+    // 本番の席の鍵: 遠隔点呼・自動点呼も中断 → 再開 → 取り消しまで通る
+    for method in ["遠隔点呼", "自動点呼"] {
+        let s = sess(t, emp, "pre_operation", method, "medical_pending", &[]).await;
+        let i = send_h(&app, "POST", &u(s, "interrupt"), t, &key, reason()).await;
         assert_eq!(
-            send_h(&app, "POST", &u(remote, step), t, &key, reason())
-                .await
-                .status,
-            403,
-            "{step}"
+            (i.status, i.json()["status"].clone()),
+            (200, json!("interrupted")),
+            "{method}"
         );
+        let r = send_h(&app, "POST", &u(s, "resume"), t, &key, reason()).await;
+        assert_eq!(
+            (r.status, r.json()["status"].clone()),
+            (200, json!("daily_inspection_pending")),
+            "{method}"
+        );
+        let c = send_h(&app, "POST", &u(s, "cancel"), t, &key, reason()).await;
+        assert_eq!(
+            (c.status, c.json()["status"].clone()),
+            (200, json!("cancelled")),
+            "{method}"
+        );
+        assert_eq!(session_status(s).await, "cancelled", "{method}");
     }
-    let stopped = sess(t, emp, "pre_operation", "自動点呼", "interrupted", &[]).await;
-    assert_eq!(
-        send_h(&app, "POST", &u(stopped, "resume"), t, &key, reason())
-            .await
-            .status,
-        403
-    );
-    assert_eq!(session_status(remote).await, "medical_pending");
-    assert_eq!(session_status(stopped).await, "interrupted");
 
     // 本番の席の鍵: IT点呼 は中断 → 再開 → 取り消しまで通る
     let it = sess(t, emp, "normal", "IT点呼", "self_declaration_pending", &[]).await;

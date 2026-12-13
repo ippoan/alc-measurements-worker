@@ -20,8 +20,9 @@
 //! - 有効時間は体温と血圧で別 (alc-migrations 222): 体温は `measurement_validity_minutes` (分、既定 30)、血圧は
 //!   `bp_validity_minutes` (NULL = 当日中 = 日本時間の同じ日付。[`BpValidity`])。時刻も別々に持つ: 体温は測定の
 //!   `medical_measured_at`、写した血圧は `bp_measured_at` (古い行は NULL で `medical_measured_at` に落とす)
-//! - 取り消し・中断・再開は運行管理者の鍵でも送れる (運行管理者の点呼の一覧から)。範囲は判定と同じ
-//!   ([`prod_manager_key`])。再開は管理者ログインか運行管理者の鍵だけ (キオスクの鍵は 401)
+//! - 取り消し・中断・再開は運行管理者の鍵でも送れる (運行管理者の点呼の一覧から)。本番の席の鍵もどの点呼方法
+//!   (遠隔・自動・通常・IT点呼) でも送れる (2026-12-14 ユーザー決定。範囲を絞るのは判定だけ: [`prod_manager_key`])。
+//!   再開は管理者ログインか運行管理者の鍵だけ (キオスクの鍵は 401)
 //!
 //! 点呼が閉じた段 (完了・中止・中断) では、点呼の記録 (`tenko_records`、不変) を書く ([`close_with_record`]。書けなければ
 //! 段の更新ごと戻して閉じず、機器故障を残して 500)。**遠隔点呼は乗務員の側が終わっても閉じない**: 指示の確認・運行報告の
@@ -892,14 +893,15 @@ pub fn resume_to(session: &TenkoSession) -> &'static str {
     }
 }
 
-/// 本番の (dev でない) 運行管理者の鍵の要求か (管理者ログインは除く)。この鍵が触れる点呼は IT点呼 だけ (判定だけは遠隔点呼も。judgment.rs) で、
-/// 開発用の席の鍵はどの点呼にも触れる (判定・取り消し・中断・再開で同じ範囲。2026-11-02 ユーザー決定)。
-/// キオスクの鍵はここに当たらない (乗務員が自分の点呼をやめる口は今までどおり)
+/// 本番の (dev でない) 運行管理者の鍵の要求か (管理者ログインは除く)。**判定 (judgment.rs) だけの範囲**: この鍵が判定できる点呼は
+/// IT点呼 と遠隔点呼と予定付きの通常点呼で、開発用の席の鍵はどの点呼も判定できる (2026-11-02 ユーザー決定)。
+/// 取り消し・中断・再開は本番の席の鍵でもどの点呼方法にも送れる (2026-12-14 ユーザー決定。ここは見ない)。
+/// キオスクの鍵はここに当たらない
 pub fn prod_manager_key(slot: &DeviceDevSlot, admin: bool) -> bool {
     !admin && slot.is_tenko_manager() && !slot.get()
 }
 
-/// [`prod_manager_key`] の要求が触れない点呼か (403)
+/// [`prod_manager_key`] の要求が判定できない点呼か (判定の口の 403。遠隔点呼は judgment.rs が先に外す)
 pub fn beyond_prod_manager(prod_manager: bool, session: &TenkoSession) -> bool {
     prod_manager
         && session.tenko_method != TENKO_METHOD_IT
@@ -1854,12 +1856,10 @@ async fn cancel_handler(
     State(state): State<AppState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
     Extension(dev): Extension<DeviceDevSlot>,
-    user: Option<Extension<AuthUser>>,
     Path(id): Path<Uuid>,
     Json(body): Json<Cancel>,
 ) -> Response {
     let log = state.log.clone();
-    let prod_manager = prod_manager_key(&dev, user.is_some());
     let alternative_measure = clean(body.alternative_measure.as_deref());
     run(
         state,
@@ -1872,9 +1872,6 @@ async fn cancel_handler(
                 let Some(cur) = fetch(tx, tenant_id, id).await? else {
                     return Ok(StatusCode::NOT_FOUND.into());
                 };
-                if beyond_prod_manager(prod_manager, &cur) {
-                    return Ok(StatusCode::FORBIDDEN.into());
-                }
                 // 判定待ちは乗務員の側が終わっている (閉じるのは運行管理者の判定)。ただし遠隔点呼の判定待ちは
                 // 運行管理者を通話で呼んでいる間なので、出ないときに乗務員がやめられる (2026-11-01 ユーザー決定)。
                 // IT点呼 の判定待ちは今までどおり取り消せない
@@ -2188,12 +2185,10 @@ async fn interrupt_handler(
     State(state): State<AppState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
     Extension(dev): Extension<DeviceDevSlot>,
-    user: Option<Extension<AuthUser>>,
     Path(id): Path<Uuid>,
     Json(body): Json<Reason>,
 ) -> Response {
     let at = now(&state);
-    let prod_manager = prod_manager_key(&dev, user.is_some());
     run(
         state,
         tenant_id,
@@ -2205,9 +2200,6 @@ async fn interrupt_handler(
                 let Some(cur) = fetch(tx, tenant_id, id).await? else {
                     return Ok(StatusCode::NOT_FOUND.into());
                 };
-                if beyond_prod_manager(prod_manager, &cur) {
-                    return Ok(StatusCode::FORBIDDEN.into());
-                }
                 if is_terminal(&cur.status) {
                     return Ok(StatusCode::BAD_REQUEST.into());
                 }
@@ -2260,7 +2252,6 @@ async fn resume_handler(
     if body.reason.trim().is_empty() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let prod_manager = prod_manager_key(&dev, user.is_some());
     // 運行管理者の鍵からは NULL のまま (承認した管理者の列なので、ログインの無い席で埋めると嘘になる)
     let by = user.as_ref().map(|Extension(u)| u.user_id);
     // 再開を判断した運行管理者の氏名 (業務前 二十 ヨ)。ログインの利用者は省略時にその名前 (空ならメール)、運行管理者の鍵は必須
@@ -2288,9 +2279,6 @@ async fn resume_handler(
                 let Some(cur) = fetch(tx, tenant_id, id).await? else {
                     return Ok(StatusCode::NOT_FOUND.into());
                 };
-                if beyond_prod_manager(prod_manager, &cur) {
-                    return Ok(StatusCode::FORBIDDEN.into());
-                }
                 if cur.status != "interrupted" {
                     return Ok(StatusCode::BAD_REQUEST.into());
                 }
