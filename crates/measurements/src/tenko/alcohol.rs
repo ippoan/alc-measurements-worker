@@ -3,7 +3,8 @@
 //! **測定の保存で進める** ([`lock_for_measurement`]・[`advance`]): キオスクは測定の完了の `PUT /measurements/{id}` に
 //! `tenko_session_id` を付ける。同じ transaction で、本人確認済み (`identity_verified`) のセッションを **測定の行の**
 //! `result`・`alcohol_level`・`face_photo_url`・`measured_at` から進める (クライアントの本文のアルコールの結果を信じない)。
-//! 検知 (`fail` / `over`) なら中止で閉じて記録を書き、webhook `alcohol_detected` を渡す。進めるのは内側の区切りの中で、
+//! 検知 (`fail` / `over`、または `pass` / `normal` でも値が 0 より上。[`status_for_result`]) なら業務前・業務後とも中止で
+//! 閉じて記録を書き、webhook `alcohol_detected` を渡す。進めるのは内側の区切りの中で、
 //! 失敗しても測定の保存は残す。
 //!
 //! アルコールの結果を本文で受ける段の口 (`PUT /tenko/sessions/{id}/alcohol`) は消した (alc-app のキオスクが測定の保存に移った)。
@@ -71,20 +72,19 @@ fn next_status(cancelled: bool, tenko_type: &str) -> Option<&'static str> {
     }
 }
 
-/// 段を進めて、検知なら記録と webhook を作る
+/// 段を進めて、検知なら記録と webhook を作る。`cancel_reason` は [`advance`] が [`status_for_result`] で 1 回だけ決めたもの
 #[allow(clippy::too_many_arguments)]
 async fn apply(
     tx: &TenantTx<'_>,
     cur: &TenkoSession,
     next: &str,
+    cancel_reason: Option<&str>,
     measurement_id: Uuid,
     result: &str,
     value: Option<f64>,
     at: DateTime<Utc>,
     log: &LogSink,
 ) -> Result<(TenkoSession, Option<Event>), Error> {
-    let judged = status_for_result(Some(result));
-    let cancel_reason = judged.and_then(|(_, r)| r).map(str::to_owned);
     let is_fail = next == "cancelled";
     let completed_at = is_fail.then_some(at);
     // 値の置き場はセッションが指す測定 1 つ。付け替える前に、前の測定の体温・血圧を新しい測定へ揃える
@@ -169,13 +169,25 @@ pub async fn advance(
         return (cur, None);
     }
     let result = m.result.as_deref();
-    let (Some(result), Some((closed, _))) = (result, status_for_result(result)) else {
+    let (Some(result), Some((closed, cancel_reason))) =
+        (result, status_for_result(result, m.alcohol_level))
+    else {
         return (cur, None);
     };
     let Some(next) = next_status(closed == "cancelled", &cur.tenko_type) else {
         return (cur, None);
     };
-    let body = apply(tx, &cur, next, m.id, result, m.alcohol_level, at, log);
+    let body = apply(
+        tx,
+        &cur,
+        next,
+        cancel_reason,
+        m.id,
+        result,
+        m.alcohol_level,
+        at,
+        log,
+    );
     match in_savepoint(tx, &SP_ALCOHOL, body).await {
         Ok(done) => done,
         Err(stage) => {

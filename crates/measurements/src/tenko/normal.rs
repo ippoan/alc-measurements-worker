@@ -157,6 +157,7 @@ async fn carins_expiry(
 /// 完了した通常点呼の測定から、点呼セッションと点呼記録を 1 組作る (rust の `normal_tenko::record`)。
 ///
 /// * 結果が `error` / 無し → `Ok(None)` (測定だけ残す。エラーにしない)
+/// * 検知 (`fail` / `over`、または `pass` / `normal` でも値が 0 より上。[`status_for_result`]) → 中止 + 中止理由「アルコール検知」
 /// * IT点呼の完了は判定待ち (`judgment_pending`。`completed_at` は NULL) で作り、記録は書かない (判定で書く)
 /// * `tenko_type` が `None` → `normal`
 /// * 既に記録済み (同じ測定、または同じ乗務員・同じ測定時刻) → `Ok(None)`
@@ -168,7 +169,8 @@ pub async fn record(
     input: &NormalTenkoInput,
     log: &LogSink,
 ) -> Result<Option<TenkoSession>, Error> {
-    let Some((status, cancel_reason)) = status_for_result(m.result.as_deref()) else {
+    let Some((status, cancel_reason)) = status_for_result(m.result.as_deref(), m.alcohol_level)
+    else {
         return Ok(None);
     };
     let tenko_type = input.tenko_type.as_deref().unwrap_or(TENKO_TYPE_NORMAL);

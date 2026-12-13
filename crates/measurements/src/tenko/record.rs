@@ -1,5 +1,5 @@
 //! 点呼の記録の規則の唯一の置き場 (Refs ippoan/rust-alc-api#680)。点呼セッションの行 ([`TenkoSession`])・列の順
-//! ([`SESSION_COLUMNS`])・アルコールの結果の閉じ方 ([`status_for_result`])・記録の hash ([`record_payload`])・記録の INSERT
+//! ([`SESSION_COLUMNS`])・アルコールの結果と値の閉じ方 ([`status_for_result`])・記録の hash ([`record_payload`])・記録の INSERT
 //! ([`write_record`])・内側の区切り ([`in_savepoint`])。
 //!
 //! 通常点呼・IT点呼 ([`super::normal`])、自動点呼・遠隔点呼の段 ([`super::flow`])、測定の保存で進めるアルコールの段
@@ -294,14 +294,29 @@ pub async fn in_savepoint<T>(
     }
 }
 
-/// アルコール測定の結果から「点呼をどう閉じるか」を決める (rust の `status_for_result`。全部の点呼で 1 本)。
+/// アルコールの値が「検知」か: 0 より上なら true (無し・0 以下・NaN は false)。
+/// 検知メール ([`crate::alert::should_alert`]) もこれを使う (判定は 1 か所)
+pub fn alcohol_detected(value: Option<f64>) -> bool {
+    value.is_some_and(|v| v > 0.0)
+}
+
+/// アルコール測定の結果と値から「点呼をどう閉じるか」を決める (rust の `status_for_result` に値の判定を足した。全部の点呼で 1 本)。
 ///
 /// * `fail` / `over` → 中止 (`cancelled`) + 中止理由「アルコール検知」
-/// * `pass` / `normal` → 完了 (`completed`)
+/// * `pass` / `normal` でも値が 0 より上 ([`alcohol_detected`]。検知メールと同じ判定) → 中止 + 中止理由「アルコール検知」
+///   (機器が微量を `normal` と返しても、画面の表示・検知メールと同じく検知として扱う。rust より厳しい)
+/// * `pass` / `normal` で値が 0 以下か無し → 完了 (`completed`)
 /// * `error` / 未知の値 / 無し → `None` (点呼として閉じない = 記録を作らない)
-pub fn status_for_result(result: Option<&str>) -> Option<(&'static str, Option<&'static str>)> {
+///
+/// 機器の `result` は書き換えない (セッション・記録の `alcohol_result` は機器の値のまま。検知は中止理由で分かる)
+pub fn status_for_result(
+    result: Option<&str>,
+    value: Option<f64>,
+) -> Option<(&'static str, Option<&'static str>)> {
+    const DETECTED: (&str, Option<&str>) = ("cancelled", Some("アルコール検知"));
     match result {
-        Some("fail") | Some("over") => Some(("cancelled", Some("アルコール検知"))),
+        Some("fail") | Some("over") => Some(DETECTED),
+        Some("pass") | Some("normal") if alcohol_detected(value) => Some(DETECTED),
         Some("pass") | Some("normal") => Some(("completed", None)),
         _ => None,
     }
@@ -475,20 +490,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn status_for_result_follows_rust_rules() {
-        assert_eq!(
-            status_for_result(Some("fail")),
-            Some(("cancelled", Some("アルコール検知")))
-        );
-        assert_eq!(
-            status_for_result(Some("over")),
-            Some(("cancelled", Some("アルコール検知")))
-        );
-        assert_eq!(status_for_result(Some("pass")), Some(("completed", None)));
-        assert_eq!(status_for_result(Some("normal")), Some(("completed", None)));
-        assert_eq!(status_for_result(Some("error")), None);
-        assert_eq!(status_for_result(Some("unknown")), None);
-        assert_eq!(status_for_result(None), None);
+    fn status_for_result_closes_by_result_and_value() {
+        type Closed = Option<(&'static str, Option<&'static str>)>;
+        const DETECTED: Closed = Some(("cancelled", Some("アルコール検知")));
+        const DONE: Closed = Some(("completed", None));
+        let table: [(Option<&str>, Option<f64>, Closed); 15] = [
+            // 機器が検知と返せば値に関わらず中止
+            (Some("fail"), None, DETECTED),
+            (Some("over"), Some(0.0), DETECTED),
+            (Some("over"), Some(0.25), DETECTED),
+            // normal / pass でも値が 0 より上なら中止 (2026-12-14: FC-1200 が 0.19 を normal と返した)
+            (Some("normal"), Some(0.01), DETECTED),
+            (Some("normal"), Some(0.19), DETECTED),
+            (Some("pass"), Some(0.19), DETECTED),
+            // 0・無し・負・NaN は検知にしない (検知メールと同じ判定)
+            (Some("normal"), Some(0.0), DONE),
+            (Some("normal"), None, DONE),
+            (Some("pass"), None, DONE),
+            (Some("pass"), Some(-0.1), DONE),
+            (Some("normal"), Some(f64::NAN), DONE),
+            // 点呼にならない結果は値があっても閉じない
+            (Some("error"), None, None),
+            (Some("error"), Some(0.3), None),
+            (Some("unknown"), Some(0.3), None),
+            (None, Some(0.3), None),
+        ];
+        let got: Vec<_> = table
+            .iter()
+            .map(|(r, v, _)| status_for_result(*r, *v))
+            .collect();
+        let want: Vec<_> = table.iter().map(|(_, _, w)| *w).collect();
+        assert_eq!(got, want);
     }
 
     #[test]

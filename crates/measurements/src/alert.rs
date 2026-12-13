@@ -44,6 +44,7 @@ use uuid::Uuid;
 
 use crate::files::{read_media, Media, SharedStore};
 use crate::models::Measurement;
+use crate::tenko::record::alcohol_detected;
 use crate::tenko::record::sql::EMPLOYEE_NAME;
 use crate::{set_device_dev, AppState, LogSink};
 
@@ -122,9 +123,10 @@ pub const RECIPIENTS: &str = "SELECT r.email \
          AND r.tenant_id = $2 AND r.enabled AND r.email IS NOT NULL \
      WHERE g.name = $1 AND g.tenant_id = $2";
 
-/// 旧が NULL か 0 以下で、新が 0 より上のときだけ true
+/// 旧が NULL か 0 以下で、新が 0 より上のときだけ true。「0 より上」は点呼の閉じ方と同じ
+/// [`crate::tenko::record::alcohol_detected`] (判定は 1 か所)
 pub fn should_alert(old: Option<f64>, new: Option<f64>) -> bool {
-    new.is_some_and(|v| v > 0.0) && !old.is_some_and(|v| v > 0.0)
+    alcohol_detected(new) && !alcohol_detected(old)
 }
 
 /// 件名と本文 (日本語。測定日時は日本時間)。乗務員名の改行は空白にする (件名に改行を入れさせない)。
