@@ -342,6 +342,71 @@ async fn identity_event_face_photo() {
     );
 }
 
+/// 顔の登録のとき撮った社員の顔写真 (`GET /api/employees/{id}/face-photo`。顔の承認で本人かを見る。Refs ippoan/alc-app#975):
+/// 写真あり → 200 (R2 のバイト列)・写真なし / 社員なし / 消した社員 / 別の tenant → 404・DB に届かない → 500・R2 の binding 無し → 503
+#[tokio::test]
+async fn employee_face_photo() {
+    let other = tenant().await;
+    let tenant = tenant().await;
+    let key = FACE.key(tenant);
+    let code = || Uuid::new_v4().simple().to_string()[..8].to_owned();
+    let with_photo = employee(tenant, "写真あり", &code()).await;
+    let without = employee(tenant, "写真なし", &code()).await;
+    let deleted = employee(tenant, "消した人", &code()).await;
+    admin()
+        .await
+        .batch_execute(&format!(
+            "UPDATE alc_api.employees SET face_photo_url = '{url}' WHERE id IN ('{with_photo}', '{deleted}'); \
+             UPDATE alc_api.employees SET deleted_at = NOW() WHERE id = '{deleted}';",
+            url = Kind::url(&key)
+        ))
+        .await
+        .unwrap();
+    let uri = |id: Uuid| format!("/api/employees/{id}/face-photo");
+
+    let store = MockStore::with(&key, BYTES);
+    let app = build_with(rt_client().await, Some(shared(&store)));
+    let res = call(&app, "GET", &uri(with_photo), Some(tenant), None).await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.headers["content-type"], "image/jpeg");
+    assert_eq!(res.body, BYTES);
+    assert_eq!(store.gets(), [key]);
+    for id in [without, deleted, Uuid::new_v4()] {
+        assert_eq!(
+            call(&app, "GET", &uri(id), Some(tenant), None).await.status,
+            404
+        );
+    }
+    // 別の tenant からは見えない
+    assert_eq!(
+        call(&app, "GET", &uri(with_photo), Some(other), None)
+            .await
+            .status,
+        404
+    );
+
+    let broken = build_with(broken_client().await, Some(shared(&store)));
+    assert_eq!(
+        call(&broken, "GET", &uri(with_photo), Some(tenant), None)
+            .await
+            .status,
+        500
+    );
+    assert!(broken.logs()[0].starts_with("measurements: employee-face-photo failed: db ("));
+
+    let no_store = build_with(rt_client().await, None);
+    assert_eq!(
+        call(&no_store, "GET", &uri(with_photo), Some(tenant), None)
+            .await
+            .status,
+        503
+    );
+    assert_eq!(
+        no_store.logs(),
+        ["measurements: employee-face-photo failed: storage (unconfigured)"]
+    );
+}
+
 // ---- 遠隔点呼・IT点呼の通話の録画 (`/api/tenko-call-recordings/...`。Refs ippoan/alc-app#870) ----
 
 /// テストの `AppState.now` (2026-10-22T22:00:00Z) のミリ秒 = 上げたファイル名の `epoch_ms`

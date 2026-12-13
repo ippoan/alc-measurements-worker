@@ -4,6 +4,8 @@
 //! - `GET /measurements/{id}/video` — R2 の動画を返す (`Content-Type: video/webm`)
 //! - `GET /tenko/identity-events/{id}/face-photo` — 点呼の本人確認 (指静脈の照合) のとき端末のカメラで撮った顔写真
 //!   (`tenko_identity_events.face_photo_url`。自己点検表 ト①。Refs ippoan/alc-app#720)。振る舞いは測定の顔写真と同じ
+//! - `GET /employees/{id}/face-photo` — 顔の登録のとき撮った社員の顔写真 (`employees.face_photo_url`)。管理者が顔の承認で
+//!   本人かを見るため (Refs ippoan/alc-app#975)。消した社員は 404。振る舞いは測定の顔写真と同じ
 //!
 //! どちらも `Cache-Control: private, max-age=3600`、本文は R2 のバイト列。測定を `tenant_id` 付きで取る →
 //! 無ければ 404、URL の列 (`face_photo_url` / `video_url`) が NULL でも 404 → URL から R2 のキーを取り出せなければ 500 →
@@ -137,6 +139,49 @@ pub fn router() -> Router<AppState> {
             "/tenko/identity-events/{id}/face-photo",
             get(get_identity_face_photo),
         )
+        .route("/employees/{id}/face-photo", get(get_employee_face_photo))
+}
+
+/// 社員の顔の登録の写真の URL (社員が居ない・消した・写真が無ければ None)
+async fn employee_face_url(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+    id: Uuid,
+) -> Result<Option<String>, tokio_postgres::Error> {
+    pg.tenant_tx(tenant_id, move |tx| {
+        Box::pin(async move {
+            Ok(tx
+                .query_typed_opt(
+                    "SELECT face_photo_url FROM alc_api.employees WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL",
+                    &[(&id, Type::UUID), (&tenant_id, Type::UUID)],
+                )
+                .await?
+                .and_then(|r| r.get::<_, Option<String>>(0)))
+        })
+    })
+    .await
+}
+
+async fn get_employee_face_photo(
+    State(state): State<AppState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    Path(id): Path<Uuid>,
+) -> Result<Response, StatusCode> {
+    let stage = "employee-face-photo";
+    let Some(files) = state.files.clone() else {
+        (state.log)(&format!(
+            "measurements: {stage} failed: storage (unconfigured)"
+        ));
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let url = {
+        let mut pg = state.pg.lock().await;
+        employee_face_url(&mut pg, tenant_id, id)
+            .await
+            .map_err(|e| state.db_fail(stage, &e))?
+    }
+    .ok_or(StatusCode::NOT_FOUND)?;
+    respond(&state, &files, tenant_id, &url, Media::FacePhoto, stage).await
 }
 
 /// 点呼の本人確認の顔写真の URL (行が無い・写真が無ければ None)
