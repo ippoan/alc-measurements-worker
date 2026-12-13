@@ -138,8 +138,13 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
 - 血圧は点呼のキオスクで測らず測定台で測る (業務前 七・八・十)。`PUT …/medical` は本文に血圧が無ければ、乗務員の最新の血圧
   (`sql::LATEST_BP`。測定台の測定) が血圧の有効時間内なら点呼の測定に写し (血圧の時刻は `bp_measured_at`)、差と安全判定に使う。
   無い・過ぎた自動点呼は `ESCALATE` で遠隔点呼として続ける (`STAND_BP_MISSING_REASON`)。dev 端末と自動点呼でない点呼は切り替えない。
+  結んだ血圧 (本文の値を含む) が基準値 (`employee_health_baselines`。行が無ければ見ない) の許容幅を超えた自動点呼も `ESCALATE` で
+  遠隔点呼へ (`BP_OVER_TOLERANCE_REASON`。判定は `bp::Baseline::is_off`、端ちょうどは超えていない)。**こちらは dev 端末でも切り替える**
+  (デモで基準値を変えて見せる)。切り替えた後の安全判定は今までどおり。`GET /api/tenko/sessions/{id}` は業務前の `medical_pending`
+  のときだけ、結ぶ予定の血圧 `stand_bp` (`{"systolic","diastolic","pulse"(null 可),"measured_at","over"}` か null。`tenko::flow::stand_bp_preview`。
+  `PUT …/medical` と同じ引き) を足す。それ以外の status・種類・他の口では欄を出さない (`TenkoSession` には足さない。応答型 `SessionWithStandBp` で包む。Refs ippoan/alc-app#987)。
 - 点呼の webhook は送らない: `PendingFire` を応答の extension に入れ、`src/lib.rs` が `wait_until` で alc-tenko-worker の
   `/internal/webhooks/fire` へ渡す (Service Binding `ALC_TENKO`。本番 `alc-tenko`・staging `alc-tenko-staging`)。dev の要求は渡さない。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 48・api_db 10・files_db 14・normal_tenko_db 28・alert_db 32・deferred_tenko_db 14・bp_db 14・report_db 17・bp_settings_db 18・upload_db 2・tenko_flow_db 27) はテストを足したら上げる。
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 56・api_db 14・files_db 19・normal_tenko_db 29・alert_db 33・deferred_tenko_db 14・bp_db 14・report_db 17・bp_settings_db 22・upload_db 2・tenko_flow_db 30) はテストを足したら上げる。
 - public repo: ホスト名・account ID・tenant UUID・Hyperdrive の設定の ID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-trouble-worker と同じ rev)。
