@@ -1639,23 +1639,24 @@ async fn medical_handler(
                     return Ok(Flow::Session(Box::new(s), None));
                 };
                 let name = employee_name(tx, tenant_id, s.employee_id).await?;
-                let mut data = json!({
-                    "session_id": s.id,
-                    "employee_id": s.employee_id,
-                    "employee_name": name.unwrap_or_default(),
-                    "tenko_type": s.tenko_type,
-                    "reason": reason,
-                    "systolic": bp.0,
-                    "diastolic": bp.1,
-                    "temperature": body.temperature,
-                    "baseline_systolic": bl.baseline_systolic,
-                    "baseline_diastolic": bl.baseline_diastolic,
-                    "baseline_temperature": bl.baseline_temperature,
-                });
                 // 測っていない値は欄ごと省く
-                if let Value::Object(m) = &mut data {
-                    m.retain(|_, v| !v.is_null());
-                }
+                let data: serde_json::Map<String, Value> = [
+                    ("session_id", json!(s.id)),
+                    ("employee_id", json!(s.employee_id)),
+                    ("employee_name", json!(name.unwrap_or_default())),
+                    ("tenko_type", json!(s.tenko_type)),
+                    ("reason", json!(reason)),
+                    ("systolic", json!(bp.0)),
+                    ("diastolic", json!(bp.1)),
+                    ("temperature", json!(body.temperature)),
+                    ("baseline_systolic", json!(bl.baseline_systolic)),
+                    ("baseline_diastolic", json!(bl.baseline_diastolic)),
+                    ("baseline_temperature", json!(bl.baseline_temperature)),
+                ]
+                .into_iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| (k.to_owned(), v))
+                .collect();
                 let payload = json!({
                     "event": ESCALATED_EVENT,
                     "timestamp": at,
