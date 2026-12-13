@@ -13,9 +13,10 @@
 //!   直前へ進める段は未測定のアルコールで有効時間を過ぎていれば `medical_pending` へ戻す)、`self-resume` は運行管理者が再開した
 //!   点呼を 1 回だけ受け (運転者が自分で止めた点呼は 400 `manager_resume_required`。再開の時刻・理由は上書きしない)、`resume` は再開した運行管理者の氏名 (`resumed_by_name`)、`cancel` は代替措置
 //! - 血圧は測定台で測る: `PUT …/medical` は本文に血圧が無ければ、血圧の有効時間内の最新の血圧を点呼の測定に写す。無ければ
-//!   自動点呼は遠隔点呼として続ける (dev 端末は切り替えない)。結んだ血圧が平時の値 (基準値) の許容幅を超えた自動点呼も
-//!   遠隔点呼へ切り替える (dev 端末でも切り替える。切り替えた後の安全判定は今までどおり)。`GET /tenko/sessions/{id}` は
-//!   業務前の `medical_pending` のときだけ、結ぶ予定の血圧 `stand_bp` ([`StandBpPreview`] か null) を足して返す
+//!   自動点呼は遠隔点呼として続ける (dev 端末は切り替えない)。結んだ血圧か体温が平時の値 (基準値) の許容幅を超えた自動点呼も
+//!   遠隔点呼へ切り替え、`tenko_escalated` を渡す (dev 端末でも切り替える。切り替えた後の安全判定は体温・血圧では中断しない)。
+//!   `GET /tenko/sessions/{id}` は業務前の `medical_pending` のときだけ、結ぶ予定の血圧 `stand_bp` ([`StandBpPreview`] か null) と
+//!   体温の基準値 `temperature_baseline` ([`TemperatureBaseline`] か null) を足して返す
 //! - 有効時間は体温と血圧で別 (alc-migrations 222): 体温は `measurement_validity_minutes` (分、既定 30)、血圧は
 //!   `bp_validity_minutes` (NULL = 当日中 = 日本時間の同じ日付。[`BpValidity`])。時刻も別々に持つ: 体温は測定の
 //!   `medical_measured_at`、写した血圧は `bp_measured_at` (古い行は NULL で `medical_measured_at` に落とす)
@@ -81,6 +82,16 @@ pub const STAND_BP_MISSING_REASON: &str = "測定台の血圧が無い (また�
 
 /// 結んだ血圧が平時の値 (基準値) の許容幅を超えた自動点呼を遠隔点呼へ切り替えた理由 (`remote_escalation_reason`)
 pub const BP_OVER_TOLERANCE_REASON: &str = "血圧が平時の値の許容幅を超えている";
+
+/// 体温が平時の値 (基準値) の許容幅を超えた自動点呼を遠隔点呼へ切り替えた理由 (`remote_escalation_reason`)。
+/// 血圧も外れていれば [`BP_OVER_TOLERANCE_REASON`] を使う
+pub const TEMPERATURE_OVER_TOLERANCE_REASON: &str = "体温が平時の値の許容幅を超えている";
+
+/// 体温・血圧の許容外で遠隔点呼へ切り替えたときに渡す webhook の種類 (受け手は ippoan/alc-tenko-worker)
+pub const ESCALATED_EVENT: &str = "tenko_escalated";
+
+/// 安全判定の項目のうち、体温・血圧のもの (許容外で遠隔点呼へ切り替えた点呼では中断の理由にしない)
+pub const VITAL_ITEMS: [&str; 3] = ["systolic", "diastolic", "temperature"];
 
 /// 業務前の自動点呼に必要な血圧の記録の日数 (東京の日付の異なり数)。満たないと遠隔点呼へ切り替える
 pub const BP_HISTORY_DAYS_REQUIRED: i64 = 10;
@@ -205,6 +216,25 @@ pub struct SafetyJudgment {
     pub failed_items: Vec<String>,
     pub judged_at: DateTime<Utc>,
     pub medical_diffs: Option<MedicalDiffs>,
+}
+
+impl SafetyJudgment {
+    /// 体温・血圧の項目 ([`VITAL_ITEMS`]) を除いて status を決め直す (差 `medical_diffs` は残す)。
+    /// 許容外で遠隔点呼へ切り替えた点呼は、運行管理者が通話で確かめるので体温・血圧では中断しない
+    pub fn excuse_vitals(&mut self) {
+        self.failed_items
+            .retain(|i| !VITAL_ITEMS.contains(&i.as_str()));
+        self.status = judgment_status(&self.failed_items).to_owned();
+    }
+}
+
+/// 引っかかった項目が無ければ pass
+fn judgment_status(failed_items: &[String]) -> &'static str {
+    if failed_items.is_empty() {
+        "pass"
+    } else {
+        "fail"
+    }
 }
 
 /// rust の `MedicalDiffs`
@@ -668,6 +698,17 @@ pub struct SessionWithStandBp {
     pub session: TenkoSession,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stand_bp: Option<Option<StandBpPreview>>,
+    /// 体温の基準値 (`stand_bp` と同じく業務前の `medical_pending` のときだけ。基準値の行が無ければ null)。
+    /// キオスクが測った体温の許容外を画面に出す (境界はサーバーと同じ「差の絶対値 > 許容幅」)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature_baseline: Option<Option<TemperatureBaseline>>,
+}
+
+/// 体温の基準値と許容幅 (`GET /tenko/sessions/{id}` の `temperature_baseline`)
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TemperatureBaseline {
+    pub baseline: f64,
+    pub tolerance: f64,
 }
 
 /// 体温 (と分で決めた血圧) の測定が有効時間を過ぎているか
@@ -731,6 +772,64 @@ where
     Some(d)
 }
 
+/// 体温・血圧の基準値との差 (基準値が無ければ差も無い)。許容を超えた項目を足す
+fn vital_diffs(
+    baseline: Option<&EmployeeHealthBaseline>,
+    systolic: Option<i32>,
+    diastolic: Option<i32>,
+    temperature: Option<f64>,
+    failed_items: &mut Vec<String>,
+) -> MedicalDiffs {
+    let Some(bl) = baseline else {
+        return MedicalDiffs::default();
+    };
+    MedicalDiffs {
+        systolic_diff: vital_diff(
+            systolic,
+            bl.baseline_systolic,
+            bl.systolic_tolerance,
+            "systolic",
+            failed_items,
+        ),
+        diastolic_diff: vital_diff(
+            diastolic,
+            bl.baseline_diastolic,
+            bl.diastolic_tolerance,
+            "diastolic",
+            failed_items,
+        ),
+        temperature_diff: vital_diff(
+            temperature,
+            bl.baseline_temperature,
+            bl.temperature_tolerance,
+            "temperature",
+            failed_items,
+        ),
+    }
+}
+
+/// 血圧・体温が基準値の許容幅を外れているか (`(血圧, 体温)`)。安全判定と同じ差の判定 ([`vital_diff`]。端ちょうどは
+/// 外れていない)。基準値の行が無ければどちらも false (既定の基準値は使わない)
+pub fn vitals_off(
+    baseline: Option<&EmployeeHealthBaseline>,
+    systolic: Option<i32>,
+    diastolic: Option<i32>,
+    temperature: Option<f64>,
+) -> (bool, bool) {
+    let mut failed = Vec::new();
+    vital_diffs(baseline, systolic, diastolic, temperature, &mut failed);
+    let temp_off = failed.iter().any(|i| i == "temperature");
+    (failed.len() > usize::from(temp_off), temp_off)
+}
+
+/// 体温・血圧の許容外で遠隔点呼へ切り替えた点呼か (切り替えの理由の語で見る。測定台の血圧が無くて切り替えた点呼は当たらない)
+pub fn escalated_for_vitals(reason: Option<&str>) -> bool {
+    matches!(
+        reason,
+        Some(BP_OVER_TOLERANCE_REASON | TEMPERATURE_OVER_TOLERANCE_REASON)
+    )
+}
+
 /// 安全判定 (rust の `perform_safety_judgment` の計算の部分)。基準値が無ければ体調は見ない
 pub fn safety_judgment(
     session: &TenkoSession,
@@ -738,38 +837,16 @@ pub fn safety_judgment(
     now: DateTime<Utc>,
 ) -> SafetyJudgment {
     let mut failed_items = Vec::new();
-    let mut diffs = MedicalDiffs::default();
-    if let Some(bl) = baseline {
-        diffs.systolic_diff = vital_diff(
-            session.systolic,
-            bl.baseline_systolic,
-            bl.systolic_tolerance,
-            "systolic",
-            &mut failed_items,
-        );
-        diffs.diastolic_diff = vital_diff(
-            session.diastolic,
-            bl.baseline_diastolic,
-            bl.diastolic_tolerance,
-            "diastolic",
-            &mut failed_items,
-        );
-        diffs.temperature_diff = vital_diff(
-            session.temperature,
-            bl.baseline_temperature,
-            bl.temperature_tolerance,
-            "temperature",
-            &mut failed_items,
-        );
-    }
+    let diffs = vital_diffs(
+        baseline,
+        session.systolic,
+        session.diastolic,
+        session.temperature,
+        &mut failed_items,
+    );
     check_self_declaration(&session.self_declaration, &mut failed_items);
     SafetyJudgment {
-        status: if failed_items.is_empty() {
-            "pass"
-        } else {
-            "fail"
-        }
-        .to_owned(),
+        status: judgment_status(&failed_items).to_owned(),
         failed_items,
         judged_at: now,
         medical_diffs: Some(diffs),
@@ -933,52 +1010,35 @@ async fn latest_stand_bp(
         .filter(|b| !bp_validity.expired(b.measured_at, now)))
 }
 
-/// 血圧が社員の基準値の許容幅を超えているか ([`crate::bp::Baseline::is_off`] と同じ判定。端ちょうどは超えていない)。
-/// 基準値の行が無ければ false (既定の基準値は使わない)
-async fn bp_over_tolerance(
+/// 社員の健康の基準値 (`employee_health_baselines`)。行が無ければ `None`
+async fn health_baseline(
     tx: &TenantTx<'_>,
     tenant_id: Uuid,
     employee_id: Uuid,
-    systolic: Option<i32>,
-    diastolic: Option<i32>,
-) -> Result<bool, Error> {
+) -> Result<Option<EmployeeHealthBaseline>, Error> {
     Ok(tx
         .query_typed_opt(
             sql::BASELINE,
             &[(&tenant_id, Type::UUID), (&employee_id, Type::UUID)],
         )
         .await?
-        .map(|r| baseline(&r))
-        .is_some_and(|b| {
-            crate::bp::Baseline {
-                systolic: b.baseline_systolic,
-                diastolic: b.baseline_diastolic,
-                systolic_tolerance: b.systolic_tolerance,
-                diastolic_tolerance: b.diastolic_tolerance,
-            }
-            .is_off(systolic, diastolic)
-        }))
+        .map(|r| baseline(&r)))
 }
 
 /// 点呼に結ぶ予定の血圧 (`PUT …/medical` が本文に血圧が無いときに写すものと同じ)。無い・有効時間を過ぎたなら `None`
+/// `over` は基準値 `bl` ([`health_baseline`]) で見る
 pub async fn stand_bp_preview(
     tx: &TenantTx<'_>,
     tenant_id: Uuid,
     employee_id: Uuid,
+    bl: Option<&EmployeeHealthBaseline>,
     now: DateTime<Utc>,
 ) -> Result<Option<StandBpPreview>, Error> {
     let v = validity(tx, tenant_id, employee_id).await?;
     let Some(b) = latest_stand_bp(tx, tenant_id, employee_id, v.bp, now).await? else {
         return Ok(None);
     };
-    let over = bp_over_tolerance(
-        tx,
-        tenant_id,
-        employee_id,
-        Some(b.systolic),
-        Some(b.diastolic),
-    )
-    .await?;
+    let (over, _) = vitals_off(bl, Some(b.systolic), Some(b.diastolic), None);
     Ok(Some(StandBpPreview {
         systolic: b.systolic,
         diastolic: b.diastolic,
@@ -1202,17 +1262,26 @@ async fn get_handler(
                 let Some(session) = row.as_ref().map(TenkoSession::from_row) else {
                     return Ok(StatusCode::NOT_FOUND.into());
                 };
-                // 体温・血圧の段 (業務前) でだけ、結ぶ予定の血圧を見せる (キオスクが運転者に見せる)
-                let stand_bp = if session.tenko_type == "pre_operation"
+                // 体温・血圧の段 (業務前) でだけ、結ぶ予定の血圧と体温の基準値を見せる (キオスクが運転者に見せる)
+                let (stand_bp, temperature_baseline) = if session.tenko_type == "pre_operation"
                     && session.status == "medical_pending"
                 {
-                    Some(stand_bp_preview(tx, tenant_id, session.employee_id, at).await?)
+                    let bl = health_baseline(tx, tenant_id, session.employee_id).await?;
+                    let preview =
+                        stand_bp_preview(tx, tenant_id, session.employee_id, bl.as_ref(), at)
+                            .await?;
+                    let temperature = bl.map(|b| TemperatureBaseline {
+                        baseline: b.baseline_temperature,
+                        tolerance: b.temperature_tolerance,
+                    });
+                    (Some(preview), Some(temperature))
                 } else {
-                    None
+                    (None, None)
                 };
                 Ok(Flow::Got(Box::new(SessionWithStandBp {
                     session,
                     stand_bp,
+                    temperature_baseline,
                 })))
             })
         },
@@ -1484,15 +1553,19 @@ async fn medical_handler(
                 }
                 // 有効な測定台の血圧が無い自動点呼は、そのまま遠隔点呼として続ける (運行管理者が通話で確かめる。
                 // オーナー決定 2026-11-05)。dev 端末は切り替えない (10 日分のルールと同じ。キオスクが警告する)。
-                // 結んだ血圧 (本文の値を含む) が基準値の許容幅を超えた自動点呼も遠隔点呼へ (dev 端末でも。デモで基準値を
-                // 変えて見せる。ユーザー決定 2026-12-13。Refs ippoan/alc-app#987)。切り替えた後の安全判定は今までどおり
-                let over = bp_over_tolerance(tx, tenant_id, cur.employee_id, bp.0, bp.1).await?;
+                // 結んだ血圧 (本文の値を含む) か体温が基準値の許容幅を超えた自動点呼も遠隔点呼へ (dev 端末でも。デモで基準値を
+                // 変えて見せる。ユーザー決定 2026-12-13・14。Refs ippoan/alc-app#987)。両方外れていれば血圧の語。
+                // 許容外で切り替えた点呼は、安全判定で体温・血圧を理由に中断しない ([`SafetyJudgment::excuse_vitals`])
+                let bl = health_baseline(tx, tenant_id, cur.employee_id).await?;
+                let (bp_off, temp_off) = vitals_off(bl.as_ref(), bp.0, bp.1, body.temperature);
                 let escalate = if cur.tenko_method != AUTO {
                     None
                 } else if stand_missing && !dev_axis {
                     Some(STAND_BP_MISSING_REASON)
-                } else if over {
+                } else if bp_off {
                     Some(BP_OVER_TOLERANCE_REASON)
+                } else if temp_off {
+                    Some(TEMPERATURE_OVER_TOLERANCE_REASON)
                 } else {
                     None
                 };
@@ -1561,7 +1634,39 @@ async fn medical_handler(
                     ],
                 )
                 .await?;
-                Ok(Flow::Session(Box::new(s), None))
+                // 許容外の切り替えは運行管理者へ知らせる (測定台の血圧が無い切り替えは知らせない。dev 端末は PendingFire が渡さない)
+                let Some(bl) = bl.filter(|_| escalated_for_vitals(Some(&reason))) else {
+                    return Ok(Flow::Session(Box::new(s), None));
+                };
+                let name = employee_name(tx, tenant_id, s.employee_id).await?;
+                // 測っていない値は欄ごと省く
+                let data: serde_json::Map<String, Value> = [
+                    ("session_id", json!(s.id)),
+                    ("employee_id", json!(s.employee_id)),
+                    ("employee_name", json!(name.unwrap_or_default())),
+                    ("tenko_type", json!(s.tenko_type)),
+                    ("reason", json!(reason)),
+                    ("systolic", json!(bp.0)),
+                    ("diastolic", json!(bp.1)),
+                    ("temperature", json!(body.temperature)),
+                    ("baseline_systolic", json!(bl.baseline_systolic)),
+                    ("baseline_diastolic", json!(bl.baseline_diastolic)),
+                    ("baseline_temperature", json!(bl.baseline_temperature)),
+                ]
+                .into_iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| (k.to_owned(), v))
+                .collect();
+                let payload = json!({
+                    "event": ESCALATED_EVENT,
+                    "timestamp": at,
+                    "tenant_id": tenant_id,
+                    "data": data,
+                });
+                Ok(Flow::Session(
+                    Box::new(s),
+                    Some(Event::new(ESCALATED_EVENT, payload)),
+                ))
             })
         },
     )
@@ -1837,17 +1942,16 @@ async fn self_declaration_handler(
                 )
                 .await?;
                 // 安全判定を続けて行う
-                let bl = tx
-                    .query_typed_opt(
-                        sql::BASELINE,
-                        &[(&tenant_id, Type::UUID), (&s.employee_id, Type::UUID)],
-                    )
-                    .await?
-                    .map(|r| baseline(&r));
+                let bl = health_baseline(tx, tenant_id, s.employee_id).await?;
                 if bl.is_none() {
                     log("measurements: no health baseline, safety judgment defaults to pass");
                 }
-                let judgment = safety_judgment(&s, bl.as_ref(), at);
+                let mut judgment = safety_judgment(&s, bl.as_ref(), at);
+                // 体温・血圧の許容外で遠隔点呼へ切り替えた点呼は、体温・血圧では中断しない (最後の通話で運行管理者が確かめる。
+                // 疾病・疲労・睡眠不足の申告は今までどおり中断。ユーザー決定 2026-12-14)
+                if escalated_for_vitals(s.remote_escalation_reason.as_deref()) {
+                    judgment.excuse_vitals();
+                }
                 let pass = judgment.status == "pass";
                 let next = if pass {
                     "daily_inspection_pending"
@@ -2459,6 +2563,86 @@ mod tests {
             serde_json::to_value(&p).unwrap(),
             json!({ "systolic": 130, "diastolic": 85, "pulse": null, "measured_at": "2026-12-13T00:30:00Z", "over": true })
         );
+    }
+
+    #[test]
+    fn temperature_baseline_json_shape() {
+        // キオスク (alc-app) が読む形
+        let b = TemperatureBaseline {
+            baseline: 36.5,
+            tolerance: 0.5,
+        };
+        assert_eq!(
+            serde_json::to_value(&b).unwrap(),
+            json!({ "baseline": 36.5, "tolerance": 0.5 })
+        );
+    }
+
+    #[test]
+    fn vitals_off_table() {
+        let tight = EmployeeHealthBaseline {
+            temperature_tolerance: 0.0,
+            ..base()
+        };
+        let lower = EmployeeHealthBaseline {
+            temperature_tolerance: 0.4,
+            ..base()
+        };
+        let bp = (Some(120), Some(80));
+        // (基準値, 最高, 最低, 体温) → (血圧, 体温)
+        for (bl, sys, dia, temp, want) in [
+            // 体温 36.6 / 基準 36.5 ±0.0 → 外れ、36.5 → 外れない
+            (Some(&tight), bp.0, bp.1, Some(36.6), (false, true)),
+            (Some(&tight), bp.0, bp.1, Some(36.5), (false, false)),
+            // ±0.5 の端ちょうどは外れない
+            (Some(&base()), bp.0, bp.1, Some(37.0), (false, false)),
+            (Some(&base()), bp.0, bp.1, Some(36.0), (false, false)),
+            // 下限側 36.0 / ±0.4 → 外れ
+            (Some(&lower), bp.0, bp.1, Some(36.0), (false, true)),
+            // 血圧だけ・両方 (最低の下限側も)
+            (Some(&base()), Some(131), bp.1, Some(36.5), (true, false)),
+            (Some(&base()), bp.0, Some(69), Some(37.1), (true, true)),
+            // 値が無ければ外れない
+            (Some(&base()), None, None, None, (false, false)),
+            // 基準値の行が無い → 外れない
+            (None, Some(200), Some(120), Some(39.0), (false, false)),
+        ] {
+            assert_eq!(vitals_off(bl, sys, dia, temp), want);
+        }
+    }
+
+    #[test]
+    fn excuse_vitals_keeps_declarations_and_diffs() {
+        let now: DateTime<Utc> = "2026-10-22T22:00:00Z".parse().unwrap();
+        let judged = |items: &[&str]| SafetyJudgment {
+            status: judgment_status(&items.iter().map(|i| i.to_string()).collect::<Vec<_>>())
+                .to_owned(),
+            failed_items: items.iter().map(|i| i.to_string()).collect(),
+            judged_at: now,
+            medical_diffs: Some(MedicalDiffs {
+                systolic_diff: Some(30),
+                ..MedicalDiffs::default()
+            }),
+        };
+        let mut j = judged(&["systolic", "diastolic", "temperature"]);
+        assert_eq!(j.status, "fail");
+        j.excuse_vitals();
+        assert_eq!((j.status.as_str(), j.failed_items.len()), ("pass", 0));
+        assert_eq!(j.medical_diffs.unwrap().systolic_diff, Some(30));
+        let mut j = judged(&["temperature", "fatigue"]);
+        j.excuse_vitals();
+        assert_eq!(
+            (j.status.as_str(), j.failed_items),
+            ("fail", vec!["fatigue".to_owned()])
+        );
+        // 切り替えの理由の語で見る (測定台の血圧が無い・手動の切り替えは当たらない)
+        assert!(escalated_for_vitals(Some(BP_OVER_TOLERANCE_REASON)));
+        assert!(escalated_for_vitals(Some(
+            TEMPERATURE_OVER_TOLERANCE_REASON
+        )));
+        assert!(!escalated_for_vitals(Some(STAND_BP_MISSING_REASON)));
+        assert!(!escalated_for_vitals(Some("通話で確認する")));
+        assert!(!escalated_for_vitals(None));
     }
 
     #[test]
