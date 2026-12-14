@@ -7,6 +7,11 @@
 //! - `GET /employees/{id}/face-photo` — 顔の登録のとき撮った社員の顔写真 (`employees.face_photo_url`)。管理者が顔の承認で
 //!   本人かを見るため (Refs ippoan/alc-app#975)。消した社員は 404。振る舞いは測定の顔写真と同じ
 //!
+//! - `GET /tenko/sessions/{id}/report-audio/{kind}` — 業務後点呼の運行報告で録音した音声 (`kind` = `vehicle_road` は
+//!   「運行の状況」の `report_vehicle_road_audio_url`、`driver_alternation` は「交替する運転者への通告」の
+//!   `report_driver_alternation_audio_url`。それ以外の `kind` は 404)。`Content-Type: audio/webm`。運行管理者の画面で再生する
+//!   (Refs yhonda-ohishi-alc/alc-app#676)。振る舞いは測定の顔写真と同じ
+//!
 //! どちらも `Cache-Control: private, max-age=3600`、本文は R2 のバイト列。測定を `tenant_id` 付きで取る →
 //! 無ければ 404、URL の列 (`face_photo_url` / `video_url`) が NULL でも 404 → URL から R2 のキーを取り出せなければ 500 →
 //! R2 の取得に失敗 (オブジェクト無しを含む) しても 500。エラー応答の本文は空 (rust と同じ)。ログは固定の語だけ。
@@ -78,6 +83,8 @@ pub enum Media {
     Video,
     /// 通話の録画。キーは保存した URL からではなく口が組み立てる ([`extract_key`] は通さない)
     CallRecording,
+    /// 業務後点呼の運行報告の音声 (`{tenant_id}/report-audio/{uuid}.webm`。[`crate::upload`] が置く)
+    ReportAudio,
 }
 
 impl Media {
@@ -87,6 +94,7 @@ impl Media {
             Self::FacePhoto => "face-photo",
             Self::Video => "video",
             Self::CallRecording => "call-recording",
+            Self::ReportAudio => "report-audio",
         }
     }
 
@@ -94,6 +102,7 @@ impl Media {
         match self {
             Self::FacePhoto => "image/jpeg",
             Self::Video | Self::CallRecording => "video/webm",
+            Self::ReportAudio => "audio/webm",
         }
     }
 
@@ -104,6 +113,7 @@ impl Media {
         match self {
             Self::FacePhoto => Some(("", ".jpg")),
             Self::Video => Some(("blow-video/", ".webm")),
+            Self::ReportAudio => Some(("report-audio/", ".webm")),
             Self::CallRecording => None,
         }
     }
@@ -140,6 +150,68 @@ pub fn router() -> Router<AppState> {
             get(get_identity_face_photo),
         )
         .route("/employees/{id}/face-photo", get(get_employee_face_photo))
+        .route(
+            "/tenko/sessions/{id}/report-audio/{kind}",
+            get(get_report_audio),
+        )
+}
+
+/// 運行報告の音声の `kind` → 引く文 (列名は固定の文から選ぶ。要求の値を SQL に入れない)。知らない `kind` は None (= 404)
+fn report_audio_sql(kind: &str) -> Option<&'static str> {
+    match kind {
+        "vehicle_road" => Some(
+            "SELECT report_vehicle_road_audio_url FROM alc_api.tenko_sessions WHERE id = $1 AND tenant_id = $2",
+        ),
+        "driver_alternation" => Some(
+            "SELECT report_driver_alternation_audio_url FROM alc_api.tenko_sessions WHERE id = $1 AND tenant_id = $2",
+        ),
+        _ => None,
+    }
+}
+
+/// 点呼の運行報告の音声の URL (点呼が無い・音声が無ければ None)
+async fn report_audio_url(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+    dev: bool,
+    id: Uuid,
+    sql: &'static str,
+) -> Result<Option<String>, tokio_postgres::Error> {
+    pg.tenant_tx(tenant_id, move |tx| {
+        Box::pin(async move {
+            set_device_dev(tx, dev).await?;
+            Ok(tx
+                .query_typed_opt(sql, &[(&id, Type::UUID), (&tenant_id, Type::UUID)])
+                .await?
+                .and_then(|r| r.get::<_, Option<String>>(0)))
+        })
+    })
+    .await
+}
+
+async fn get_report_audio(
+    State(state): State<AppState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    Extension(dev): Extension<DeviceDevSlot>,
+    Path((id, kind)): Path<(Uuid, String)>,
+) -> Result<Response, StatusCode> {
+    let media = Media::ReportAudio;
+    let stage = media.stage();
+    let sql = report_audio_sql(&kind).ok_or(StatusCode::NOT_FOUND)?;
+    let Some(files) = state.files.clone() else {
+        (state.log)(&format!(
+            "measurements: {stage} failed: storage (unconfigured)"
+        ));
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let url = {
+        let mut pg = state.pg.lock().await;
+        report_audio_url(&mut pg, tenant_id, dev.get(), id, sql)
+            .await
+            .map_err(|e| state.db_fail(stage, &e))?
+    }
+    .ok_or(StatusCode::NOT_FOUND)?;
+    respond(&state, &files, tenant_id, &url, media, stage).await
 }
 
 /// 社員の顔の登録の写真の URL (社員が居ない・消した・写真が無ければ None)
@@ -439,5 +511,37 @@ mod tests {
         );
         assert_eq!(Media::CallRecording.content_type(), "video/webm");
         assert_eq!(Media::CallRecording.stage(), "call-recording");
+    }
+
+    #[test]
+    fn report_audio_keys_are_webm_under_report_audio() {
+        let u = u();
+        let audio = |url: &str| extract_key(url, T, Media::ReportAudio);
+        // upload が返す `r2://alc-media/{key}` から取れる
+        assert_eq!(
+            audio(&format!("r2://alc-media/{T}/report-audio/{u}.webm")),
+            Some(format!("{T}/report-audio/{u}.webm"))
+        );
+        // 動画・写真のキーは音声の口で読まない
+        assert_eq!(
+            audio(&format!("https://h.test/{T}/blow-video/{u}.webm")),
+            None
+        );
+        assert_eq!(audio(&format!("https://h.test/{T}/{u}.jpg")), None);
+        assert_eq!(Media::ReportAudio.content_type(), "audio/webm");
+        assert_eq!(Media::ReportAudio.stage(), "report-audio");
+    }
+
+    #[test]
+    fn report_audio_kinds_are_the_two_report_items() {
+        assert!(report_audio_sql("vehicle_road")
+            .unwrap()
+            .contains("report_vehicle_road_audio_url"));
+        assert!(report_audio_sql("driver_alternation")
+            .unwrap()
+            .contains("report_driver_alternation_audio_url"));
+        for k in ["", "video", "report_vehicle_road_audio_url"] {
+            assert_eq!(report_audio_sql(k), None);
+        }
     }
 }

@@ -407,6 +407,111 @@ async fn employee_face_photo() {
     );
 }
 
+/// 業務後点呼の運行報告の音声 (`GET /api/tenko/sessions/{id}/report-audio/{kind}`。Refs yhonda-ohishi-alc/alc-app#676):
+/// 音声あり → 200 (audio/webm・R2 のバイト列)・音声なし / 点呼なし / 別の tenant / 知らない kind → 404・
+/// DB に届かない → 500・R2 の binding 無し → 503
+#[tokio::test]
+async fn report_audio() {
+    let other = tenant().await;
+    let tenant = tenant().await;
+    let emp = employee(tenant, "運行者", &Uuid::new_v4().simple().to_string()[..8]).await;
+    let audio_key = || format!("{tenant}/report-audio/{}.webm", Uuid::new_v4());
+    let (road, alt) = (audio_key(), audio_key());
+    let (with_audio, without) = (Uuid::new_v4(), Uuid::new_v4());
+    admin()
+        .await
+        .batch_execute(&format!(
+            "INSERT INTO alc_api.tenko_sessions (id, tenant_id, employee_id, tenko_type, status, \
+             report_vehicle_road_audio_url, report_driver_alternation_audio_url) VALUES \
+             ('{with_audio}', '{tenant}', '{emp}', 'post_operation', 'identity_verified', 'r2://alc-media/{road}', 'r2://alc-media/{alt}'), \
+             ('{without}', '{tenant}', '{emp}', 'post_operation', 'identity_verified', NULL, NULL);"
+        ))
+        .await
+        .unwrap();
+    let uri = |id: Uuid, kind: &str| format!("/api/tenko/sessions/{id}/report-audio/{kind}");
+    let audio: &[u8] = b"\x1a\x45\xdf\xa3audio-bytes";
+
+    let store = std::sync::Arc::new(MockStore::default());
+    for (key, bytes) in [(&road, audio), (&alt, &b"alt"[..])] {
+        store
+            .objects
+            .lock()
+            .unwrap()
+            .insert(key.clone(), bytes.to_vec());
+    }
+    let app = build_with(rt_client().await, Some(shared(&store)));
+    for (kind, body) in [("vehicle_road", audio), ("driver_alternation", &b"alt"[..])] {
+        let res = call(&app, "GET", &uri(with_audio, kind), Some(tenant), None).await;
+        assert_eq!(res.status, 200);
+        assert_eq!(res.headers["content-type"], "audio/webm");
+        assert_eq!(res.headers["cache-control"], "private, max-age=3600");
+        assert_eq!(res.body, body);
+    }
+    assert_eq!(store.gets(), [road.clone(), alt.clone()]);
+    // 音声なし・点呼なし・知らない kind
+    for (id, kind) in [
+        (without, "vehicle_road"),
+        (without, "driver_alternation"),
+        (Uuid::new_v4(), "vehicle_road"),
+        (with_audio, "video"),
+        (with_audio, "report_vehicle_road_audio_url"),
+    ] {
+        assert_eq!(
+            call(&app, "GET", &uri(id, kind), Some(tenant), None)
+                .await
+                .status,
+            404
+        );
+    }
+    // 別の tenant からは見えない (点呼の行が引けない)
+    assert_eq!(
+        call(
+            &app,
+            "GET",
+            &uri(with_audio, "vehicle_road"),
+            Some(other),
+            None
+        )
+        .await
+        .status,
+        404
+    );
+    assert_eq!(store.gets().len(), 2);
+
+    let broken = build_with(broken_client().await, Some(shared(&store)));
+    assert_eq!(
+        call(
+            &broken,
+            "GET",
+            &uri(with_audio, "vehicle_road"),
+            Some(tenant),
+            None
+        )
+        .await
+        .status,
+        500
+    );
+    assert!(broken.logs()[0].starts_with("measurements: report-audio failed: db ("));
+
+    let no_store = build_with(rt_client().await, None);
+    assert_eq!(
+        call(
+            &no_store,
+            "GET",
+            &uri(with_audio, "vehicle_road"),
+            Some(tenant),
+            None
+        )
+        .await
+        .status,
+        503
+    );
+    assert_eq!(
+        no_store.logs(),
+        ["measurements: report-audio failed: storage (unconfigured)"]
+    );
+}
+
 // ---- 遠隔点呼・IT点呼の通話の録画 (`/api/tenko-call-recordings/...`。Refs ippoan/alc-app#870) ----
 
 /// テストの `AppState.now` (2026-10-22T22:00:00Z) のミリ秒 = 上げたファイル名の `epoch_ms`
