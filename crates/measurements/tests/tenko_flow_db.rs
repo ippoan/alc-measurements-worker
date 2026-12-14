@@ -2791,7 +2791,8 @@ async fn alcohol_detected_from_the_measurement() {
 }
 
 /// 機器が `normal` と返しても値が 0 より上なら検知: 自動点呼・遠隔点呼、業務前・業務後とも中止で閉じ、記録と webhook を作る
-/// (2026-12-14: FC-1200 が 0.19 mg/L を normal と返し、点呼が完了で閉じた)。値が 0 なら今までどおり進む
+/// (2026-12-14: FC-1200 が 0.19 mg/L を normal と返し、点呼が完了で閉じた)。測定の判定は保存で `over` に書き換わり、
+/// セッションの `alcohol_result`・webhook もそれを写す。値が 0 なら今までどおり `normal` で進む
 #[tokio::test]
 async fn normal_result_with_alcohol_value_is_detected() {
     let app = app().await;
@@ -2873,10 +2874,10 @@ async fn normal_result_with_alcohol_value_is_detected() {
         want.push((
             json!(status),
             reason,
-            json!("normal"),
+            json!(if detected { "over" } else { "normal" }),
             usize::from(detected),
             if detected {
-                vec![("alcohol_detected".to_owned(), json!("normal"), json!(value))]
+                vec![("alcohol_detected".to_owned(), json!("over"), json!(value))]
             } else {
                 vec![]
             },

@@ -173,7 +173,8 @@ async fn test_normal_result_with_alcohol_value_is_cancelled() {
         .map(|(_, _, _, st, r)| (1, st.to_string(), r.map(str::to_owned)))
         .collect();
     assert_eq!(got, want);
-    // 中止の 3 件と完了の 1 件はどれも記録を書く。機器の結果は書き換えない
+    // 中止の 3 件と完了の 1 件はどれも記録を書く。値が 0 より上の normal / pass は保存で over / fail に書き換わり、
+    // 記録の判定もそれを写す (値 > 0 を normal / pass で残さない。0 の normal はそのまま)
     assert_eq!(counts_any_method(tenant).await, (4, 4));
     let results: Vec<Option<String>> = admin()
         .await
@@ -187,14 +188,14 @@ async fn test_normal_result_with_alcohol_value_is_cancelled() {
         .iter()
         .map(|r| r.get(0))
         .collect();
-    let normal = Some("normal".to_owned());
+    let over = Some("over".to_owned());
     assert_eq!(
         results,
         vec![
-            normal.clone(),
-            normal.clone(),
-            normal,
-            Some("pass".to_owned())
+            Some("fail".to_owned()),
+            Some("normal".to_owned()),
+            over.clone(),
+            over
         ]
     );
 }

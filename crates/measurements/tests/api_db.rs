@@ -1077,3 +1077,83 @@ async fn test_interrupt_does_not_record_tenko() {
     assert_eq!(counts_any_method(tenant).await, (0, 0));
     assert!(sessions_for_measurement(tenant, &m_id).await.is_empty());
 }
+
+/// 値が 0 より上なのに機器が `normal` / `pass` と返した保存は、行の判定を `over` / `fail` に書き換えて残す
+/// (2026-12-14 ユーザー決定「値 > 0 を pass/normal で記録するな」)。値は保存後の行で見るので、値だけ後から来た PUT でも
+/// 書き換わる。0 は今どおり。書き換えたらログ 1 行 (元と先の判定だけ)
+#[tokio::test]
+async fn test_alcohol_value_over_zero_is_saved_as_detected() {
+    let app = app().await;
+    let tenant = tenant().await;
+    let emp = employee(tenant, "運行者", "RW1").await;
+    let post = |result: &str, value: f64| {
+        let mut b = measurement_body(emp, result, "2026-12-14T00:00:00Z", false, None);
+        b["alcohol_value"] = json!(value);
+        b
+    };
+
+    // 作成 (POST): normal+0.19 → over、pass+0.01 → fail、normal+0.0 → normal
+    let mut created = vec![];
+    for (result, value) in [("normal", 0.19), ("pass", 0.01), ("normal", 0.0)] {
+        let r = call(
+            &app,
+            "POST",
+            "/api/measurements",
+            Some(tenant),
+            Some(post(result, value)),
+        )
+        .await;
+        assert_eq!(r.status, 201);
+        let j = r.json();
+        let stored: String = admin()
+            .await
+            .query_one(
+                "SELECT result FROM alc_api.measurements WHERE id = $1",
+                &[&Uuid::parse_str(j["id"].as_str().unwrap()).unwrap()],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        created.push((j["result_type"].clone(), stored));
+    }
+    assert_eq!(
+        created,
+        vec![
+            (json!("over"), "over".to_owned()),
+            (json!("fail"), "fail".to_owned()),
+            (json!("normal"), "normal".to_owned()),
+        ]
+    );
+
+    // 更新 (PUT): 判定 normal・値なしで完了し、値だけ後から 0.19 が来ても over になる
+    let m_id = start_measurement(&app, tenant, emp).await;
+    let first = put_measurement_ok(
+        &app,
+        tenant,
+        &m_id,
+        &json!({ "status": "completed", "result_type": "normal" }),
+    )
+    .await;
+    assert_eq!(first["result_type"], "normal");
+    let later = put_measurement_ok(&app, tenant, &m_id, &json!({ "alcohol_value": 0.19 })).await;
+    assert_eq!(later["result_type"], "over");
+    let got = call(
+        &app,
+        "GET",
+        &format!("/api/measurements/{m_id}"),
+        Some(tenant),
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(got["result_type"], "over");
+
+    assert_eq!(
+        app.logs(),
+        vec![
+            "measurements: alcohol detected: result normal rewritten to over",
+            "measurements: alcohol detected: result pass rewritten to fail",
+            "measurements: alcohol detected: result normal rewritten to over",
+        ]
+    );
+}

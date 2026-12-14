@@ -6,6 +6,8 @@
 //!   確定待ち (`tenko_pending`) にする (rust に無い。[`crate::deferred`])
 //! - `POST /measurements` — 完了済みの測定を 1 件作る (201。オフラインの送り直しと同じ形)。点呼の記録も PUT と同じ
 //!   (ただし点呼方法・本人確認の方法は受けない = 通常点呼・記録なし)
+//! - `PUT`・`POST` とも、保存後の行の値が 0 より上なのに判定が `normal` / `pass` なら、同じ transaction で `over` / `fail` に
+//!   書き換えてから点呼へ渡す ([`crate::tenko::record::detected_result`]。rust に無い)
 //! - `GET /measurements` — 絞り込み (乗務員・結果・期間・status) と `measured_at` の新しい順のページ
 //!   (`per_page` 既定 50・上限 100、`page` 既定 1・下限 1)
 //! - `GET /measurements/{id}` — 1 件 (無ければ 404)
@@ -17,7 +19,7 @@
 //! 測定台の血圧の回数の制限 (PUT の 422)・回数の問い合わせ (`GET /measurements/bp-count`) と、血圧を外す口 (`POST /measurements/{id}/exclude-bp`) は [`crate::bp_limit`]。
 
 use alc_core_wasm::{DeviceDevSlot, TenantId};
-use alc_worker_db::PgClient;
+use alc_worker_db::{PgClient, TenantTx};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
@@ -36,6 +38,7 @@ use crate::models::{
 use crate::report;
 use crate::tenko::alcohol::{advance, lock_for_measurement};
 use crate::tenko::fire::{Event, PendingFire};
+use crate::tenko::record::detected_result;
 use crate::tenko::{record_as_tenko_if_marked, NormalTenkoInput, TenkoSession};
 use crate::{set_device_dev, AppState, LogSink};
 
@@ -132,6 +135,42 @@ pub mod sql {
     pub fn get() -> String {
         format!("SELECT {MEASUREMENT_COLUMNS} FROM measurements WHERE id = $1 AND tenant_id = $2")
     }
+
+    /// 保存した行の判定を検知の値へ書き換える ([`crate::tenko::record::detected_result`])。$1 判定 / $2 測定 / $3 tenant
+    pub fn rewrite_result() -> String {
+        format!(
+            "UPDATE measurements SET result = $1 WHERE id = $2 AND tenant_id = $3 \
+             RETURNING {MEASUREMENT_COLUMNS}"
+        )
+    }
+}
+
+/// 保存した行の値が検知 (0 より上) なのに判定が `normal` / `pass` なら、同じ transaction で `over` / `fail` に書き換えた行を返す
+/// (点呼の記録・段・webhook が書き換え後の判定を写す。値は保存後の行で見るので、値だけ後から来た保存でも書き換わる)。
+/// 書き換えたらログ 1 行 (元の判定と書き換えた判定。識別子は出さない)
+async fn rewrite_detected(
+    tx: &TenantTx<'_>,
+    m: Measurement,
+    log: &LogSink,
+) -> Result<Measurement, Error> {
+    let Some(to) = detected_result(m.result.as_deref(), m.alcohol_level) else {
+        return Ok(m);
+    };
+    let row = tx
+        .query_typed_one(
+            &sql::rewrite_result(),
+            &[
+                (&to, Type::TEXT),
+                (&m.id, Type::UUID),
+                (&m.tenant_id, Type::UUID),
+            ],
+        )
+        .await?;
+    log(&format!(
+        "measurements: alcohol detected: result {} rewritten to {to}",
+        m.result.as_deref().unwrap_or_default()
+    ));
+    Ok(Measurement::from_row(&row))
 }
 
 type Param<'a> = (&'a (dyn ToSql + Sync), Type);
@@ -242,7 +281,7 @@ pub async fn create(
                     ],
                 )
                 .await?;
-            let m = Measurement::from_row(&row);
+            let m = rewrite_detected(tx, Measurement::from_row(&row), &log).await?;
             // INSERT なので旧値は無い (新が 0 より上なら検知メールを送る)
             let alert = should_alert(None, m.alcohol_level);
             // POST は点呼方法・本人確認の方法を受けない (従来どおり通常点呼・記録なし)。点呼セッションの id も返さない
@@ -366,8 +405,8 @@ pub async fn update(
                 let Some(row) = row else {
                     return Ok(Some(None));
                 };
-                let m = Measurement::from_row(&row);
                 let tenko_pending: bool = row.get(MEASUREMENT_COLUMN_COUNT);
+                let m = rewrite_detected(tx, Measurement::from_row(&row), &log).await?;
                 // 入力に値が無くても COALESCE で旧値が残るので、input ではなく UPDATE 後の m で見る
                 // 中断した測定 (status = interrupted) はアルコール検知メールを出さない (血圧の通知・点呼の記録は completed だけ)
                 let triggers = Triggers {
