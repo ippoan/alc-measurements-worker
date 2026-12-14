@@ -2061,6 +2061,107 @@ async fn list_filters_by_office_and_device() {
     }
 }
 
+/// 一覧と 1 件取得の `bp_measured_at` (点呼に写した測定台の血圧の時刻)。測定台の血圧を写した点呼は時刻が入り、
+/// 点呼の場で測った (NULL) ・測定の無い点呼は null。体温の時刻に落とさない (画面が null を「点呼時に測定」と読む)。
+/// 1 件取得は `medical_pending` 以外でも出す。他社の一覧には出ない
+#[tokio::test]
+async fn sessions_show_stand_bp_measured_at() {
+    let app = app().await;
+    let t = tenant().await;
+    let other = tenant().await;
+    let emp = employee(t, "血圧 時刻").await;
+    let stand = sess(
+        t,
+        emp,
+        "pre_operation",
+        "自動点呼",
+        "completed",
+        &[
+            ("systolic", "128"),
+            ("diastolic", "82"),
+            ("medical_measured_at", "'2026-10-01T00:10:00Z'"),
+            ("bp_measured_at", "'2026-10-01T00:00:00Z'"),
+            ("created_at", "'2026-10-01T00:00:00Z'"),
+        ],
+    )
+    .await;
+    let at_tenko = sess(
+        t,
+        emp,
+        "pre_operation",
+        "遠隔点呼",
+        "completed",
+        &[
+            ("systolic", "130"),
+            ("diastolic", "84"),
+            ("medical_measured_at", "'2026-10-02T00:10:00Z'"),
+            ("created_at", "'2026-10-02T00:00:00Z'"),
+        ],
+    )
+    .await;
+    let none = sess(
+        t,
+        emp,
+        "pre_operation",
+        "遠隔点呼",
+        "interrupted",
+        &[("created_at", "'2026-10-03T00:00:00Z'")],
+    )
+    .await;
+
+    let all = send(&app, "GET", "/api/tenko/sessions", t, None)
+        .await
+        .json();
+    let listed: Vec<(Value, Value)> = all["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["id"].clone(), s["bp_measured_at"].clone()))
+        .collect();
+    assert_eq!(
+        listed,
+        vec![
+            (json!(none.to_string()), Value::Null),
+            (json!(at_tenko.to_string()), Value::Null),
+            (json!(stand.to_string()), json!("2026-10-01T00:00:00Z")),
+        ]
+    );
+    for (id, want) in [
+        (stand, json!("2026-10-01T00:00:00Z")),
+        (at_tenko, Value::Null),
+        (none, Value::Null),
+    ] {
+        let g = send(&app, "GET", &format!("/api/tenko/sessions/{id}"), t, None)
+            .await
+            .json();
+        assert_eq!(
+            (
+                g["id"].clone(),
+                g.as_object().unwrap().contains_key("bp_measured_at"),
+                g["bp_measured_at"].clone()
+            ),
+            (json!(id.to_string()), true, want)
+        );
+    }
+    // 他社の要求には出ない (一覧は空、1 件取得は 404)
+    let o = send(&app, "GET", "/api/tenko/sessions", other, None)
+        .await
+        .json();
+    assert_eq!(o["total"], json!(0));
+    assert_eq!(
+        send(
+            &app,
+            "GET",
+            &format!("/api/tenko/sessions/{stand}"),
+            other,
+            None
+        )
+        .await
+        .status,
+        404
+    );
+}
+
 /// 記録が書けなければ点呼を閉じない (段の更新ごと戻して 500 `record_failed`)。機器故障 `measurement_recording_failed` を残す。
 /// アルコール検知は測定の保存と中止を残し、機器故障だけ足す
 #[tokio::test]

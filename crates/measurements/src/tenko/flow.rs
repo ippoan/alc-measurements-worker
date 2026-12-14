@@ -303,12 +303,14 @@ pub struct SessionFilter {
     pub per_page: Option<i64>,
 }
 
-/// 一覧の 1 件: セッションと、その測定の端末 (`measurements.device_id`。測定が無い・端末が無ければ null)
+/// 一覧の 1 件: セッションと、その測定の端末 (`measurements.device_id`。測定が無い・端末が無ければ null) と
+/// 点呼に写した測定台の血圧の時刻 (`measurements.bp_measured_at`。点呼の場で測った・測定が無い・古い行は null)
 #[derive(Debug, Serialize)]
 pub struct ListedSession {
     #[serde(flatten)]
     pub session: TenkoSession,
     pub device_id: Option<String>,
+    pub bp_measured_at: Option<DateTime<Utc>>,
 }
 
 impl TxOutput for ListedSession {}
@@ -361,11 +363,11 @@ pub mod sql {
         WHERE
     );
 
-    /// $11 件数 / $12 飛ばす件数。最後の列は測定の端末 ([`LIST_DEVICE_COL`])
+    /// $11 件数 / $12 飛ばす件数。最後の 2 列は測定の端末 ([`LIST_DEVICE_COL`]) と写した血圧の時刻 ([`LIST_BP_MEASURED_AT_COL`])
     pub const LIST: &str = concatcp!(
         "SELECT ",
         SESSION_COLUMNS,
-        ", m.device_id FROM alc_api.tenko_sessions s",
+        ", m.device_id, m.bp_measured_at FROM alc_api.tenko_sessions s",
         MEASUREMENT_JOIN,
         " WHERE ",
         WHERE,
@@ -374,6 +376,9 @@ pub mod sql {
 
     /// [`LIST`] の端末の列の位置 ([`SESSION_COLUMNS`] の直後)
     pub const LIST_DEVICE_COL: usize = 59;
+
+    /// [`LIST`] の写した血圧の時刻の列の位置 (端末の直後)
+    pub const LIST_BP_MEASURED_AT_COL: usize = LIST_DEVICE_COL + 1;
 
     /// 未消費の予定。$1 id / $2 tenant_id → employee_id, tenko_type, responsible_manager_name, vehicle_number
     pub const SCHEDULE_UNCONSUMED: &str =
@@ -589,6 +594,11 @@ pub mod sql {
         "SELECT COALESCE(bp_measured_at, medical_measured_at) FROM alc_api.measurements \
          WHERE id = $1 AND tenant_id = $2";
 
+    /// 点呼に写した測定台の血圧の時刻そのもの (点呼の場で測った・古い行は NULL。[`BP_MEASURED_AT`] と違い体温の時刻に
+    /// 落とさない — 画面が NULL を「点呼時に測定」と読む)。$1 measurement_id / $2 tenant_id
+    pub const STAND_BP_MEASURED_AT: &str =
+        "SELECT bp_measured_at FROM alc_api.measurements WHERE id = $1 AND tenant_id = $2";
+
     /// 有効時間を過ぎた体温・血圧を測り直させる。$1 id / $2 tenant_id
     pub const BACK_TO_MEDICAL: &str = concatcp!(
         "WITH s AS (UPDATE alc_api.tenko_sessions SET status = 'medical_pending', updated_at = NOW() \
@@ -718,7 +728,7 @@ pub struct StandBpPreview {
 }
 
 /// `GET /tenko/sessions/{id}` の応答。点呼の欄はそのまま (`TenkoSession` は記録の hash の元なので欄を足さない)、
-/// 業務前の `medical_pending` のときだけ `stand_bp` を足す (それ以外は欄を出さない)
+/// 業務前の `medical_pending` のときだけ `stand_bp` を足す (それ以外は欄を出さない)。`bp_measured_at` は常に出す
 #[derive(Debug, Serialize)]
 pub struct SessionWithStandBp {
     #[serde(flatten)]
@@ -729,6 +739,9 @@ pub struct SessionWithStandBp {
     /// キオスクが測った体温の許容外を画面に出す (境界はサーバーと同じ「差の絶対値 > 許容幅」)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature_baseline: Option<Option<TemperatureBaseline>>,
+    /// 点呼に写した測定台の血圧の時刻 (`measurements.bp_measured_at`。status を問わず出す。点呼の場で測った・
+    /// 測定が無い・古い行は null)
+    pub bp_measured_at: Option<DateTime<Utc>>,
 }
 
 /// 体温の基準値と許容幅 (`GET /tenko/sessions/{id}` の `temperature_baseline`)
@@ -1301,6 +1314,7 @@ pub async fn list(
                 .map(|r| ListedSession {
                     session: TenkoSession::from_row(r),
                     device_id: r.get(sql::LIST_DEVICE_COL),
+                    bp_measured_at: r.get(sql::LIST_BP_MEASURED_AT_COL),
                 })
                 .collect();
             Ok((total, sessions))
@@ -1346,10 +1360,21 @@ async fn get_handler(
                 } else {
                     (None, None)
                 };
+                let bp_measured_at: Option<DateTime<Utc>> = match session.measurement_id {
+                    Some(mid) => tx
+                        .query_typed_opt(
+                            sql::STAND_BP_MEASURED_AT,
+                            &[(&mid, Type::UUID), (&tenant_id, Type::UUID)],
+                        )
+                        .await?
+                        .and_then(|r| r.get(0)),
+                    None => None,
+                };
                 Ok(Flow::Got(Box::new(SessionWithStandBp {
                     session,
                     stand_bp,
                     temperature_baseline,
+                    bp_measured_at,
                 })))
             })
         },
