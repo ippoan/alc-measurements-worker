@@ -5234,7 +5234,7 @@ async fn temperature_over_tolerance_interrupts_then_manager_resume_escalates() {
     assert_eq!(events(&app).len(), 1);
 }
 
-/// 許容外で中断した点呼は運転者の自己再開 (`self-resume`) では続けられず、切り替えもしない (運行管理者の再開が先)。
+/// 許容外で中断した点呼は運転者の自己再開 (`self-resume`) では続けられず (中断中は `session_not_resumable`)、切り替えもしない (運行管理者の再開が先)。
 /// 申告で中断した自動点呼を運行管理者が再開しても切り替えない
 #[tokio::test]
 async fn vitals_interrupt_not_escalated_by_self_resume() {
@@ -5266,7 +5266,7 @@ async fn vitals_interrupt_not_escalated_by_self_resume() {
     .await;
     assert_eq!(
         (r.status, r.json()["error"].clone()),
-        (400, json!("manager_resume_required"))
+        (400, json!("session_not_resumable"))
     );
     let row = admin()
         .await
