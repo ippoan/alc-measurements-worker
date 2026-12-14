@@ -808,14 +808,22 @@ fn vital_diffs(
             "diastolic",
             failed_items,
         ),
+        // 体温は 0.1 単位の整数に直してから比べる (f64 のままだと 36.8 − 37.0 が −0.2000…03 になり端ちょうどが外れる。
+        // 画面の `isOverTolerance` と同じ規則)。NaN・無限は比べない (外れにしない)
         temperature_diff: vital_diff(
-            temperature,
-            bl.baseline_temperature,
-            bl.temperature_tolerance,
+            temperature.filter(|t| t.is_finite()).map(tenths),
+            tenths(bl.baseline_temperature),
+            tenths(bl.temperature_tolerance),
             "temperature",
             failed_items,
-        ),
+        )
+        .map(|d| d as f64 / 10.0),
     }
+}
+
+/// 体温 (℃) を 0.1 単位の整数に直す (値はどれも正なので四捨五入の向きは JS の `Math.round` と同じ)
+fn tenths(x: f64) -> i64 {
+    (x * 10.0).round() as i64
 }
 
 /// 血圧・体温が基準値の許容幅を外れているか (`(血圧, 体温)`)。安全判定と同じ差の判定 ([`vital_diff`]。端ちょうどは
@@ -2646,6 +2654,15 @@ mod tests {
             temperature_tolerance: 0.4,
             ..base()
         };
+        let b37 = EmployeeHealthBaseline {
+            baseline_temperature: 37.0,
+            temperature_tolerance: 0.2,
+            ..base()
+        };
+        let b37_tight = EmployeeHealthBaseline {
+            temperature_tolerance: 0.0,
+            ..b37.clone()
+        };
         let bp = (Some(120), Some(80));
         // (基準値, 最高, 最低, 体温) → (血圧, 体温)
         for (bl, sys, dia, temp, want) in [
@@ -2664,9 +2681,23 @@ mod tests {
             (Some(&base()), None, None, None, (false, false)),
             // 基準値の行が無い → 外れない
             (None, Some(200), Some(120), Some(39.0), (false, false)),
+            // 37.0 ±0.2: 浮動小数の端ちょうど (36.8 − 37.0 = −0.2000…03) は外れない
+            (Some(&b37), bp.0, bp.1, Some(36.8), (false, false)),
+            (Some(&b37), bp.0, bp.1, Some(36.7), (false, true)),
+            (Some(&b37), bp.0, bp.1, Some(37.2), (false, false)),
+            (Some(&b37), bp.0, bp.1, Some(37.3), (false, true)),
+            // 37.0 ±0.0
+            (Some(&b37_tight), bp.0, bp.1, Some(37.0), (false, false)),
+            (Some(&b37_tight), bp.0, bp.1, Some(37.1), (false, true)),
+            // NaN は外れにしない
+            (Some(&b37_tight), bp.0, bp.1, Some(f64::NAN), (false, false)),
         ] {
             assert_eq!(vitals_off(bl, sys, dia, temp), want);
         }
+        // 差は 0.1 単位に丸めた値
+        let mut failed = Vec::new();
+        let diffs = vital_diffs(Some(&b37), None, None, Some(36.8), &mut failed);
+        assert_eq!((diffs.temperature_diff, failed.len()), (Some(-0.2), 0));
     }
 
     #[test]
