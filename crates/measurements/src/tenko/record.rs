@@ -300,6 +300,18 @@ pub fn alcohol_detected(value: Option<f64>) -> bool {
     value.is_some_and(|v| v > 0.0)
 }
 
+/// 値が検知 ([`alcohol_detected`]) なのに機器の判定が `normal` / `pass` なら、記録に残す判定 (`normal` → `over`、`pass` → `fail`。
+/// どちらも既存の検知の値)。書き換えが要らなければ `None` (値が 0 以下・無し・NaN、判定が `over` / `fail` / `error` / 無し)。
+/// 測定の保存がこれで行の `result` を書き換えてから、点呼の記録・段・webhook へ渡す (値が 0 より上を `normal` / `pass` で残さない。
+/// 2026-12-14 ユーザー決定。ハブの生の受信は機器の記録なので触らない)
+pub fn detected_result(result: Option<&str>, value: Option<f64>) -> Option<&'static str> {
+    match result {
+        Some("normal") if alcohol_detected(value) => Some("over"),
+        Some("pass") if alcohol_detected(value) => Some("fail"),
+        _ => None,
+    }
+}
+
 /// アルコール測定の結果と値から「点呼をどう閉じるか」を決める (rust の `status_for_result` に値の判定を足した。全部の点呼で 1 本)。
 ///
 /// * `fail` / `over` → 中止 (`cancelled`) + 中止理由「アルコール検知」
@@ -308,7 +320,8 @@ pub fn alcohol_detected(value: Option<f64>) -> bool {
 /// * `pass` / `normal` で値が 0 以下か無し → 完了 (`completed`)
 /// * `error` / 未知の値 / 無し → `None` (点呼として閉じない = 記録を作らない)
 ///
-/// 機器の `result` は書き換えない (セッション・記録の `alcohol_result` は機器の値のまま。検知は中止理由で分かる)
+/// 測定の保存は、値が検知の `pass` / `normal` を先に [`detected_result`] で `fail` / `over` に書き換えるので、
+/// 保存からは 1 本目の腕に来る (2 本目の腕は書き換え前の値を見る呼び手のための守り)
 pub fn status_for_result(
     result: Option<&str>,
     value: Option<f64>,
@@ -518,6 +531,33 @@ mod tests {
         let got: Vec<_> = table
             .iter()
             .map(|(r, v, _)| status_for_result(*r, *v))
+            .collect();
+        let want: Vec<_> = table.iter().map(|(_, _, w)| *w).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn detected_result_rewrites_only_normal_and_pass_with_a_value() {
+        let table: [(Option<&str>, Option<f64>, Option<&str>); 12] = [
+            // 値が 0 より上の normal / pass だけを検知の値へ
+            (Some("normal"), Some(0.19), Some("over")),
+            (Some("pass"), Some(0.01), Some("fail")),
+            // 0・無し・負・NaN は書き換えない
+            (Some("normal"), Some(0.0), None),
+            (Some("pass"), None, None),
+            (Some("pass"), Some(-0.1), None),
+            (Some("normal"), Some(f64::NAN), None),
+            // 既に検知・error・無しはそのまま
+            (Some("over"), Some(0.19), None),
+            (Some("fail"), Some(0.19), None),
+            (Some("error"), Some(0.19), None),
+            (Some("unknown"), Some(0.19), None),
+            (None, Some(0.19), None),
+            (None, None, None),
+        ];
+        let got: Vec<_> = table
+            .iter()
+            .map(|(r, v, _)| detected_result(*r, *v))
             .collect();
         let want: Vec<_> = table.iter().map(|(_, _, w)| *w).collect();
         assert_eq!(got, want);

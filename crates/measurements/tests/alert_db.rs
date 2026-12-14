@@ -1,7 +1,8 @@
 //! アルコール検知メール (Refs ippoan/alc-app#436) を口から実 DB まで通す。送り手は `MockMailer` (送った 1 通ずつを記録する)。
 //!
 //! 条件は DB の列 `alcohol_level` (API の欄 `alcohol_value`) が **旧が NULL か 0 以下 → 新が 0 より上** になった保存だけ
-//! (機器の判定 `result_type` は見ない)。宛先はテナントの notify のグループ「アルコール検知」のメンバーで、宛先ごとに 1 通。
+//! (機器の判定 `result_type` は見ない。値が 0 より上の `pass` / `normal` は保存で `over` / `fail` に書き換わりログが 1 行出るので、
+//! ここの本文は機器が検知で返す `over` を送る。書き換えは tests/api_db.rs)。宛先はテナントの notify のグループ「アルコール検知」のメンバーで、宛先ごとに 1 通。
 //! ログは固定の語だけ (メールアドレス・tenant_id・氏名を出さない)。
 
 mod support;
@@ -76,7 +77,7 @@ fn app_with(pg: alc_worker_db::PgClient, mailer: &Arc<MockMailer>) -> App {
 
 /// POST (201) して応答の JSON を返す
 async fn post(app: &App, tenant: Uuid, emp: Uuid, level: f64) -> Value {
-    let mut body = measurement_body(emp, "pass", AT, false, None);
+    let mut body = measurement_body(emp, "over", AT, false, None);
     body["alcohol_value"] = json!(level);
     let res = call(app, "POST", "/api/measurements", Some(tenant), Some(body)).await;
     assert_eq!(res.status, 201);
@@ -85,7 +86,7 @@ async fn post(app: &App, tenant: Uuid, emp: Uuid, level: f64) -> Value {
 
 /// PUT (200)。`level` が無ければ `alcohol_value` を送らない
 async fn put(app: &App, tenant: Uuid, id: &str, level: Option<f64>) -> Value {
-    let mut body = completed_body("pass", AT, false, None, None);
+    let mut body = completed_body("over", AT, false, None, None);
     match level {
         Some(v) => body["alcohol_value"] = json!(v),
         None => {
@@ -121,7 +122,7 @@ fn app_with_files(
 
 /// `face_photo_url` 付きで POST (201) して応答の JSON を返す
 async fn post_with_photo(app: &App, tenant: Uuid, emp: Uuid, level: f64, url: &str) -> Value {
-    let mut body = measurement_body(emp, "pass", AT, false, None);
+    let mut body = measurement_body(emp, "over", AT, false, None);
     body["alcohol_value"] = json!(level);
     body["face_photo_url"] = json!(url);
     let res = call(app, "POST", "/api/measurements", Some(tenant), Some(body)).await;
@@ -161,7 +162,7 @@ async fn test_response_returns_before_the_photo_is_read_and_the_mail_is_sent() {
     let store = MockStore::with(&key, PHOTO);
     let mailer = Arc::new(MockMailer::default());
     let app = app_with_files(&store, &mailer, rt_client().await);
-    let mut body = measurement_body(emp, "pass", AT, false, None);
+    let mut body = measurement_body(emp, "over", AT, false, None);
     body["alcohol_value"] = json!(0.25);
     body["face_photo_url"] = json!(photo_url(&key));
     let headers = [("content-type", "application/json")];
@@ -215,7 +216,7 @@ async fn test_put_attaches_the_photo_saved_by_the_same_put() {
     let app = app_with_files(&store, &mailer, rt_client().await);
     let id = start_measurement(&app, tenant, emp).await;
 
-    let mut body = completed_body("pass", AT, false, None, None);
+    let mut body = completed_body("over", AT, false, None, None);
     body["alcohol_value"] = json!(0.1);
     body["face_photo_url"] = json!(photo_url(&key));
     put_measurement_ok(&app, tenant, &id, &body).await;
@@ -788,7 +789,7 @@ async fn test_dev_device_detection_goes_only_to_the_dev_group() {
     let app = app_with(rt_client().await, &mailer);
 
     // 開発用の端末の検知は開発用のグループにだけ、件名に【開発用】
-    let mut body = measurement_body(emp, "pass", AT, false, None);
+    let mut body = measurement_body(emp, "over", AT, false, None);
     body["alcohol_value"] = json!(0.3);
     let dev = [("X-Device-Dev", "1"), ("content-type", "application/json")];
     let res = call_raw(
