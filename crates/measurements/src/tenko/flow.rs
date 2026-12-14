@@ -12,6 +12,8 @@
 //!   測定の有効時間 (社員の基準値。`PUT …/medical` は過ぎた測定を 400 `measurement_expired`、再開・自己再開・アルコールの段の
 //!   直前へ進める段は未測定のアルコールで有効時間を過ぎていれば `medical_pending` へ戻す)、`self-resume` は運行管理者が再開した
 //!   点呼を 1 回だけ受け (運転者が自分で止めた点呼は 400 `manager_resume_required`。再開の時刻・理由は上書きしない)、`resume` は再開した運行管理者の氏名 (`resumed_by_name`)、`cancel` は代替措置
+//! - 乗務員のやり直し (理由が `乗務員が最初からやり直した`) の取消は、予定を未消費に戻す (同じ予定でやり直せるように。
+//!   それ以外の理由の取消は予定を消費したまま)
 //! - 再開 (`resume`・`self-resume`) のたびに `tenko_resume_events` (alc-migrations 255) へ 1 行 (同じ transaction。書けなければ
 //!   再開ごと失敗。`resume_to` は有効時間切れで戻した後の、応答で返す status)
 //! - 血圧は測定台で測る: `PUT …/medical` は本文に血圧が無ければ、血圧の有効時間内の最新の血圧を点呼の測定に写す。無ければ
@@ -95,6 +97,11 @@ pub const ESCALATED_EVENT: &str = "tenko_escalated";
 
 /// 安全判定の項目のうち、体温・血圧のもの (許容外で遠隔点呼へ切り替えた点呼では中断の理由にしない)
 pub const VITAL_ITEMS: [&str; 3] = ["systolic", "diastolic", "temperature"];
+
+/// 乗務員がキオスクの「最初からやり直す」で取り消した点呼の取消理由。この理由の取消だけ予定を未消費に戻す
+/// ([`sql::RELEASE_SCHEDULE`])。alc-app の `web/app/components/TenkoKiosk.vue:461` の `RESTART_CANCEL_REASON` と
+/// それを固定するテスト `web/tests/components/TenkoKiosk.test.ts:918` と同じ文字列 (変えるなら 3 か所とも)
+pub const RESTART_CANCEL_REASON: &str = "乗務員が最初からやり直した";
 
 /// 業務前の自動点呼に必要な血圧の記録の日数 (東京の日付の異なり数)。満たないと遠隔点呼へ切り替える
 pub const BP_HISTORY_DAYS_REQUIRED: i64 = 10;
@@ -381,6 +388,12 @@ pub mod sql {
     pub const CONSUME_SCHEDULE: &str =
         "UPDATE alc_api.tenko_schedules SET consumed = TRUE, updated_at = NOW() \
          WHERE id = $1 AND tenant_id = $2";
+
+    /// 乗務員のやり直しで取り消した点呼の予定を未消費に戻す。$1 session_id / $2 tenant_id
+    /// (`tenko_sessions.schedule_id` は残るので、取り消した点呼と予定の結び付きは点呼の側に残る)
+    pub const RELEASE_SCHEDULE: &str =
+        "UPDATE alc_api.tenko_schedules SET consumed = FALSE, consumed_by_session_id = NULL, updated_at = NOW() \
+         WHERE consumed_by_session_id = $1 AND tenant_id = $2";
 
     /// $1 session_id / $2 schedule_id / $3 tenant_id
     /// 点呼の本人確認の記録 (alc-migrations 221。自己点検表 ト①)。監視カメラの切り出しの元にもなる。
@@ -1905,7 +1918,16 @@ async fn cancel_handler(
                 ];
                 Ok(
                     match close_with_record(tx, one(tx, sql::CANCEL, &args), &log).await? {
-                        Ok(s) => Flow::Session(Box::new(s), None),
+                        Ok(s) => {
+                            if body.reason.as_deref() == Some(RESTART_CANCEL_REASON) {
+                                tx.execute_typed(
+                                    sql::RELEASE_SCHEDULE,
+                                    &[(&id, Type::UUID), (&tenant_id, Type::UUID)],
+                                )
+                                .await?;
+                            }
+                            Flow::Session(Box::new(s), None)
+                        }
                         Err(e) => Flow::Api(e),
                     },
                 )

@@ -5254,3 +5254,100 @@ async fn remote_started_session_temperature_off_still_interrupts() {
         (json!("interrupted"), json!(["temperature"]))
     );
 }
+
+/// 予定の消費の状態 (consumed, consumed_by_session_id)
+async fn schedule_consumption(sch: Uuid) -> (bool, Option<Uuid>) {
+    let row = admin()
+        .await
+        .query_one(
+            "SELECT consumed, consumed_by_session_id FROM alc_api.tenko_schedules WHERE id = $1",
+            &[&sch],
+        )
+        .await
+        .unwrap();
+    (row.get(0), row.get(1))
+}
+
+async fn start_scheduled(app: &App, t: Uuid, sch: Uuid, emp: Uuid) -> Got {
+    send(
+        app,
+        "POST",
+        "/api/tenko/sessions/start",
+        t,
+        Some(json!({ "schedule_id": sch, "employee_id": emp })),
+    )
+    .await
+}
+
+async fn cancel(app: &App, t: Uuid, id: &str, reason: &str) {
+    let got = send(
+        app,
+        "POST",
+        &format!("/api/tenko/sessions/{id}/cancel"),
+        t,
+        Some(json!({ "reason": reason })),
+    )
+    .await;
+    assert_eq!(got.status, 200);
+    let s = got.json();
+    assert_eq!(
+        (s["status"].clone(), s["cancel_reason"].clone()),
+        (json!("cancelled"), json!(reason))
+    );
+}
+
+// 乗務員の「最初からやり直す」(alc-app の TenkoKiosk.vue の RESTART_CANCEL_REASON) で取り消した点呼は、予定を未消費に戻し、
+// 同じ予定でまた始められる。取り消した点呼の schedule_id は残る
+#[tokio::test]
+async fn driver_restart_cancel_releases_schedule() {
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "やり直し 太郎").await;
+    bp_history(t, emp, 10).await;
+    let sch = schedule(t, emp, "pre_operation", Some("安全運転")).await;
+
+    let got = start_scheduled(&app, t, sch, emp).await;
+    assert_eq!(got.status, 201);
+    let first = got.json()["id"].as_str().unwrap().to_string();
+    let first_id: Uuid = first.parse().unwrap();
+    assert_eq!(schedule_consumption(sch).await, (true, Some(first_id)));
+
+    cancel(&app, t, &first, "乗務員が最初からやり直した").await;
+    assert_eq!(schedule_consumption(sch).await, (false, None));
+    let kept: Option<Uuid> = admin()
+        .await
+        .query_one(
+            "SELECT schedule_id FROM alc_api.tenko_sessions WHERE id = $1",
+            &[&first_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(kept, Some(sch));
+
+    // 同じ予定でやり直せる (新しい点呼が予定を消費する)
+    let again = start_scheduled(&app, t, sch, emp).await;
+    assert_eq!(again.status, 201);
+    let second: Uuid = again.json()["id"].as_str().unwrap().parse().unwrap();
+    assert_ne!(second, first_id);
+    assert_eq!(schedule_consumption(sch).await, (true, Some(second)));
+}
+
+// やり直し以外の理由の取消は、今までどおり予定を消費したまま (同じ予定ではもう始められない)
+#[tokio::test]
+async fn other_cancel_keeps_schedule_consumed() {
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "取消 花子").await;
+    bp_history(t, emp, 10).await;
+    let sch = schedule(t, emp, "pre_operation", Some("安全運転")).await;
+
+    let got = start_scheduled(&app, t, sch, emp).await;
+    assert_eq!(got.status, 201);
+    let id = got.json()["id"].as_str().unwrap().to_string();
+    let id_uuid: Uuid = id.parse().unwrap();
+
+    cancel(&app, t, &id, "運行管理者がキャンセル").await;
+    assert_eq!(schedule_consumption(sch).await, (true, Some(id_uuid)));
+    assert_eq!(start_scheduled(&app, t, sch, emp).await.status, 404);
+}
