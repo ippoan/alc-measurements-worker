@@ -4636,8 +4636,8 @@ async fn stand_bp_ties_to_tenko() {
     let uri = |id: Uuid, step: &str| format!("/api/tenko/sessions/{id}/{step}");
 
     // 当日中 (要求の今 10/23 07:00 JST と同じ日付) の最新の測定台の血圧を写す。古い方 (20:00Z) は使わない。
-    // 150/90 は基準 120/80 ±10 を超えるので中断し、運行管理者の再開で遠隔点呼へ切り替わる
-    // (切り替えた点呼は安全判定で血圧を理由に中断しない)
+    // 150/90 は基準 120/80 ±10 を超えるので中断し (企業オプション「自動で遠隔点呼へ」は off)、運行管理者の再開で
+    // 自動点呼のまま自己申告の段から続く (再開した点呼は安全判定で血圧を理由に中断しない)
     let emp = employee(t, "測定台 一郎").await;
     baseline(t, emp).await;
     stand(emp, "2026-10-22T20:00:00Z").await;
@@ -4683,7 +4683,7 @@ async fn stand_bp_ties_to_tenko() {
         bp_at.map(|t| t.to_rfc3339()),
         Some("2026-10-22T21:45:00+00:00".to_owned())
     );
-    // 運行管理者の再開で遠隔点呼へ切り替わり、自己申告の段から続く
+    // 運行管理者の再開で自動点呼のまま自己申告の段から続く (遠隔点呼へは切り替えない)
     let r = send_h(
         &app,
         "POST",
@@ -4696,9 +4696,9 @@ async fn stand_bp_ties_to_tenko() {
     .json();
     assert_eq!(
         (r["status"].clone(), r["tenko_method"].clone()),
-        (json!("self_declaration_pending"), json!("遠隔点呼"))
+        (json!("self_declaration_pending"), json!("自動点呼"))
     );
-    // 差に血圧が入る (基準 120/80 ±10)。許容外で遠隔点呼へ切り替えたので、安全判定は血圧で中断せず pass (差は残る)
+    // 差に血圧が入る (基準 120/80 ±10)。許容外の中断を運行管理者が再開したので、安全判定は血圧で中断せず pass (差は残る)
     let decl = send(
         &app,
         "PUT",
