@@ -1148,8 +1148,14 @@ async fn test_alcohol_value_over_zero_is_saved_as_detected() {
     .json();
     assert_eq!(got["result_type"], "over");
 
+    // 検知メールの準備のログ (テストではメーラーが無い) は除き、書き換えの行だけを比べる
+    let rewritten: Vec<String> = app
+        .logs()
+        .into_iter()
+        .filter(|l| l.starts_with("measurements: alcohol detected:"))
+        .collect();
     assert_eq!(
-        app.logs(),
+        rewritten,
         vec![
             "measurements: alcohol detected: result normal rewritten to over",
             "measurements: alcohol detected: result pass rewritten to fail",
