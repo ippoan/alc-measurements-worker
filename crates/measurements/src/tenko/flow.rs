@@ -18,9 +18,12 @@
 //!   再開ごと失敗。`resume_to` は有効時間切れで戻した後の、応答で返す status)
 //! - 血圧は測定台で測る: `PUT …/medical` は本文に血圧が無ければ、血圧の有効時間内の最新の血圧を点呼の測定に写す。無ければ
 //!   自動点呼は遠隔点呼として続ける (dev 端末は切り替えない)。結んだ血圧か体温が平時の値 (基準値) の許容幅を超えた自動点呼は
-//!   **中断する** (安全判定の中断と同じ書き方・`tenko_interrupted`。dev 端末でも)。運行管理者が確かめて再開 (`resume`) したら、
-//!   同じ transaction で遠隔点呼へ切り替えて自己申告の段から続け、`tenko_escalated` を渡す (運転者の `self-resume` では
-//!   切り替えない。切り替えた後の安全判定は体温・血圧では中断しない)。
+//!   **中断する** (安全判定の中断と同じ書き方・`tenko_interrupted`。dev 端末でも)。中断の後はキオスクが 2 択を出す:
+//!   「遠隔点呼へ移行」= `PUT …/escalate-remote` で同じ transaction のうちに自己申告の段へ戻して遠隔点呼へ切り替え、
+//!   `tenko_escalated` を渡す (再開の記録も 1 行) / 「中断」= 運行管理者の再開 (`resume`) を待ち、**自動点呼のまま**自己申告の
+//!   段から続ける。どちらの後も安全判定は体温・血圧では中断しない。企業オプション「自動で遠隔点呼へ」
+//!   (`tenko_settings.vitals_auto_remote`、alc-migrations 258。行が無ければ false) が true のテナントは中断せず、医療の段で
+//!   そのまま遠隔点呼へ切り替えて `tenko_escalated` を渡す (ユーザー決定 2026-12-14。Refs alc-app#676)。
 //!   `GET /tenko/sessions/{id}` は業務前の `medical_pending` のときだけ、結ぶ予定の血圧 `stand_bp` ([`StandBpPreview`] か null) と
 //!   体温の基準値 `temperature_baseline` ([`TemperatureBaseline`] か null) を足して返す
 //! - 有効時間は体温と血圧で別 (alc-migrations 222): 体温は `measurement_validity_minutes` (分、既定 30)、血圧は
@@ -87,17 +90,22 @@ pub const REMOTE: &str = "遠隔点呼";
 /// 有効な測定台の血圧が無い自動点呼を遠隔点呼へ切り替えた理由 (`remote_escalation_reason`)
 pub const STAND_BP_MISSING_REASON: &str = "測定台の血圧が無い (または有効時間を過ぎた)";
 
-/// 結んだ血圧が平時の値 (基準値) の許容幅を超えて中断した自動点呼を、運行管理者の再開で遠隔点呼へ切り替えた理由
+/// 結んだ血圧が平時の値 (基準値) の許容幅を超えて中断した自動点呼を、乗務員の「遠隔点呼へ移行」(または企業オプションの直行) で遠隔点呼へ切り替えた理由
 /// (`remote_escalation_reason`。中断の webhook `tenko_interrupted` の `data.reason` にも入れる)
 pub const BP_OVER_TOLERANCE_REASON: &str = "血圧が平時の値の許容幅を超えている";
 
-/// 体温が平時の値 (基準値) の許容幅を超えて中断した自動点呼を、運行管理者の再開で遠隔点呼へ切り替えた理由 (同上)。
+/// 体温が平時の値 (基準値) の許容幅を超えて中断した自動点呼を、遠隔点呼へ切り替えた理由 (同上)。
 /// 血圧も外れていれば [`BP_OVER_TOLERANCE_REASON`] を使う
 pub const TEMPERATURE_OVER_TOLERANCE_REASON: &str = "体温が平時の値の許容幅を超えている";
 
-/// 体温・血圧の許容外で中断した点呼を、運行管理者の再開で遠隔点呼へ切り替えたときに渡す webhook の種類
+/// 体温・血圧の許容外で遠隔点呼へ切り替えたとき (企業オプションの直行・中断からの「遠隔点呼へ移行」) に渡す webhook の種類
 /// (受け手は ippoan/alc-tenko-worker)
 pub const ESCALATED_EVENT: &str = "tenko_escalated";
+
+/// 体温・血圧の許容外の中断から乗務員が「遠隔点呼へ移行」を選んだときの再開の記録 (`tenko_resume_events`) の理由と、
+/// 再開した人の欄に入れる語 (運行管理者の再開と見分ける。kind は `self`・本人確認の方法は無し)
+pub const DRIVER_ESCALATE_REASON: &str = "乗務員が遠隔点呼へ移行を選択";
+pub const DRIVER_ESCALATE_BY_NAME: &str = "乗務員 (遠隔点呼へ移行を選択)";
 
 /// 安全判定の項目のうち、体温・血圧のもの (許容外の中断の印。再開で遠隔点呼へ切り替えた点呼では中断の理由にしない)
 pub const VITAL_ITEMS: [&str; 3] = ["systolic", "diastolic", "temperature"];
@@ -554,6 +562,16 @@ pub mod sql {
         RETURNING_SESSION
     );
 
+    /// 企業オプション「自動で遠隔点呼へ」(alc-migrations 258)。$1 tenant_id → 行が無ければ 0 行 (= false)
+    pub const VITALS_AUTO_REMOTE: &str =
+        "SELECT vitals_auto_remote FROM alc_api.tenko_settings WHERE tenant_id = $1";
+
+    /// 体温・血圧の許容外で中断した点呼を、乗務員の「遠隔点呼へ移行」で自己申告の段へ戻す (続けて [`ESCALATE`])。
+    /// $1 id / $2 tenant_id
+    pub const REOPEN_FOR_REMOTE: &str = "UPDATE alc_api.tenko_sessions \
+         SET status = 'self_declaration_pending', updated_at = NOW() \
+         WHERE id = $1 AND tenant_id = $2 AND status = 'interrupted'";
+
     pub const ESCALATE: &str = concatcp!(
         "WITH s AS (UPDATE alc_api.tenko_sessions SET tenko_method = '遠隔点呼', escalated_to_remote_at = NOW(), \
              remote_escalation_reason = $1, updated_at = NOW() \
@@ -893,10 +911,25 @@ pub fn vitals_reason(failed_items: &[String]) -> Option<&'static str> {
 }
 
 /// 医療の段で体温・血圧の許容外により中断した自動点呼か。そうなら遠隔点呼へ切り替える理由の語を返す
-/// (運行管理者の再開で切り替える。[`resume_handler`])。印は中断の安全判定の `failed_items` (体温・血圧の項目)。
+/// (乗務員の「遠隔点呼へ移行」= `escalate-remote` で切り替える。運行管理者の再開 [`resume_handler`] は自動点呼のまま自己申告の段へ)。印は中断の安全判定の `failed_items` (体温・血圧の項目)。
 /// 自己申告より前に中断したので自己申告は無い。切り替えた後は遠隔点呼なので二度は当たらない
 pub fn interrupted_for_vitals(s: &TenkoSession) -> Option<&'static str> {
-    if s.status != "interrupted" || s.tenko_method != AUTO || s.self_declaration.is_some() {
+    if s.status != "interrupted" {
+        return None;
+    }
+    vitals_judgment_reason(s)
+}
+
+/// 体温・血圧の許容外で中断し、運行管理者の再開で自動点呼のまま自己申告の段へ戻った点呼か (自己申告の段の安全判定で
+/// 体温・血圧を理由にもう一度中断しないため。運行管理者は再開の前に確かめている)。印は中断の安全判定の `failed_items`
+/// (再開は判定を消さない) と `resumed_at`
+pub fn resumed_after_vitals(s: &TenkoSession) -> bool {
+    s.resumed_at.is_some() && vitals_judgment_reason(s).is_some()
+}
+
+/// 自己申告より前の自動点呼の安全判定が体温・血圧で引っかかっていれば、その理由の語
+fn vitals_judgment_reason(s: &TenkoSession) -> Option<&'static str> {
+    if s.tenko_method != AUTO || s.self_declaration.is_some() {
         return None;
     }
     let items: Vec<String> = s
@@ -1648,14 +1681,25 @@ async fn medical_handler(
                 // 有効な測定台の血圧が無い自動点呼は、そのまま遠隔点呼として続ける (運行管理者が通話で確かめる。
                 // オーナー決定 2026-11-05)。dev 端末は切り替えない (10 日分のルールと同じ。キオスクが警告する)。
                 // 結んだ血圧 (本文の値を含む) か体温が基準値の許容幅を超えた自動点呼は、切り替えずに中断する (dev 端末でも。
-                // デモで基準値を変えて見せる)。運行管理者が確かめて再開したら遠隔点呼へ切り替える ([`interrupted_for_vitals`]。
+                // デモで基準値を変えて見せる)。キオスクの「遠隔点呼へ移行」で遠隔点呼へ、運行管理者の再開なら自動点呼のまま続ける ([`interrupted_for_vitals`]。
                 // ユーザー決定 2026-12-14。Refs ippoan/alc-app#676)。中断は測定台の血圧が無い切り替えより先に見る
                 let bl = health_baseline(tx, tenant_id, cur.employee_id).await?;
                 let (bp_off, temp_off) = vitals_off(bl.as_ref(), bp.0, bp.1, body.temperature);
+                // 企業オプション「自動で遠隔点呼へ」が on のテナントは中断せず遠隔点呼へ直行する (#987 の元の動き。両方外れて
+                // いれば血圧の語。Refs alc-app#676)
                 let auto = cur.tenko_method == AUTO;
-                let interrupt = auto && (bp_off || temp_off);
-                let escalate = (auto && !interrupt && stand_missing && !dev_axis)
-                    .then_some(STAND_BP_MISSING_REASON);
+                let off = auto && (bp_off || temp_off);
+                let auto_remote = off && vitals_auto_remote(tx, tenant_id).await?;
+                let interrupt = off && !auto_remote;
+                let escalate = if auto_remote {
+                    Some(if bp_off {
+                        BP_OVER_TOLERANCE_REASON
+                    } else {
+                        TEMPERATURE_OVER_TOLERANCE_REASON
+                    })
+                } else {
+                    (auto && !off && stand_missing && !dev_axis).then_some(STAND_BP_MISSING_REASON)
+                };
                 // 値の置き場の測定に先に書く (セッションの応答はその測定から読む)。測定を持たない古いセッションは、
                 // 開始の口と同じ started の測定を作って結ぶ
                 let mid: Uuid = match cur.measurement_id {
@@ -1727,11 +1771,25 @@ async fn medical_handler(
                     ],
                 )
                 .await?;
-                Ok(Flow::Session(Box::new(s), None))
+                // 許容外の切り替えは運行管理者へ知らせる (測定台の血圧が無い切り替えは知らせない)
+                let event = if escalated_for_vitals(Some(&reason)) {
+                    Some(escalated_event(tx, &s, &reason, at).await?)
+                } else {
+                    None
+                };
+                Ok(Flow::Session(Box::new(s), event))
             })
         },
     )
     .await
+}
+
+/// 企業オプション「自動で遠隔点呼へ」([`sql::VITALS_AUTO_REMOTE`]。行が無ければ false)
+async fn vitals_auto_remote(tx: &TenantTx<'_>, tenant_id: Uuid) -> Result<bool, Error> {
+    Ok(tx
+        .query_typed_opt(sql::VITALS_AUTO_REMOTE, &[(&tenant_id, Type::UUID)])
+        .await?
+        .is_some_and(|r| r.get::<_, bool>(0)))
 }
 
 /// 安全判定で中断する (status = interrupted・`interrupted_at`・判定を書き、点呼の記録を作って閉じる)。webhook
@@ -1828,6 +1886,50 @@ async fn escalated_event(
     Ok(Event::new(ESCALATED_EVENT, payload))
 }
 
+/// 体温・血圧の許容外で中断した点呼を、乗務員の「遠隔点呼へ移行」で続ける。自己申告の段へ戻し ([`sql::REOPEN_FOR_REMOTE`])、
+/// 遠隔点呼へ切り替え ([`sql::ESCALATE`]。理由は中断の理由の語)、`tenko_escalated` を渡し、中断から抜けたことを
+/// `tenko_resume_events` に 1 行 (kind `self`・本人確認の方法なし・理由と氏名は [`DRIVER_ESCALATE_REASON`] /
+/// [`DRIVER_ESCALATE_BY_NAME`]。運行管理者の再開の列 `resumed_*` は書かない)。測定が有効時間を過ぎていれば測り直しから
+async fn escalate_from_vitals_interrupt(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    id: Uuid,
+    vitals: &'static str,
+    at: DateTime<Utc>,
+) -> Result<Flow, Error> {
+    tx.execute_typed(
+        sql::REOPEN_FOR_REMOTE,
+        &[(&id, Type::UUID), (&tenant_id, Type::UUID)],
+    )
+    .await?;
+    let reason = vitals.to_owned();
+    let s = one(
+        tx,
+        sql::ESCALATE,
+        &[
+            (&reason, Type::TEXT),
+            (&id, Type::UUID),
+            (&tenant_id, Type::UUID),
+        ],
+    )
+    .await?;
+    let event = escalated_event(tx, &s, &reason, at).await?;
+    let s = back_to_medical_if_expired(tx, s, at).await?;
+    insert_resume_event(
+        tx,
+        &s,
+        ResumeEvent {
+            kind: "self",
+            reason: DRIVER_ESCALATE_REASON,
+            by: None,
+            by_name: Some(DRIVER_ESCALATE_BY_NAME),
+            identity_method: None,
+        },
+    )
+    .await?;
+    Ok(Flow::Session(Box::new(s), Some(event)))
+}
+
 async fn escalate_handler(
     State(state): State<AppState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
@@ -1835,6 +1937,7 @@ async fn escalate_handler(
     Path(id): Path<Uuid>,
     Json(body): Json<Escalate>,
 ) -> Response {
+    let at = now(&state);
     let reason = body.reason.trim().to_owned();
     if reason.is_empty() || reason.chars().count() > MAX_ESCALATE_REASON_LEN {
         return StatusCode::BAD_REQUEST.into_response();
@@ -1856,6 +1959,11 @@ async fn escalate_handler(
                     || matches!(cur.status.as_str(), "completed" | "cancelled")
                 {
                     return Ok(StatusCode::BAD_REQUEST.into());
+                }
+                // 体温・血圧の許容外で中断した点呼で乗務員が「遠隔点呼へ移行」を選んだ: 自己申告の段へ戻して遠隔点呼へ
+                // 切り替える (同じ transaction)。理由は本文ではなく中断の理由の語 ([`escalated_for_vitals`] が見る)
+                if let Some(vitals) = interrupted_for_vitals(&cur) {
+                    return escalate_from_vitals_interrupt(tx, tenant_id, id, vitals, at).await;
                 }
                 let s = one(
                     tx,
@@ -2106,10 +2214,13 @@ async fn self_declaration_handler(
                     log("measurements: no health baseline, safety judgment defaults to pass");
                 }
                 let mut judgment = safety_judgment(&s, bl.as_ref(), at);
-                // 体温・血圧の許容外で中断し、運行管理者の再開で遠隔点呼へ切り替えた点呼は、体温・血圧ではもう中断しない
+                // 体温・血圧の許容外で中断し、遠隔点呼へ切り替えた点呼は、体温・血圧ではもう中断しない
                 // (運行管理者は再開の前に確かめ、最後の通話でも確かめる。
                 // 疾病・疲労・睡眠不足の申告は今までどおり中断。ユーザー決定 2026-12-14)
-                if escalated_for_vitals(s.remote_escalation_reason.as_deref()) {
+                // 運行管理者の再開で自動点呼のまま戻った点呼も同じ (運行管理者が再開の前に確かめた。ユーザー決定 2026-12-14)
+                if escalated_for_vitals(s.remote_escalation_reason.as_deref())
+                    || resumed_after_vitals(&cur)
+                {
                     judgment.excuse_vitals();
                 }
                 if judgment.status == "pass" {
@@ -2418,10 +2529,9 @@ async fn resume_handler(
                 if cur.status != "interrupted" {
                     return Ok(StatusCode::BAD_REQUEST.into());
                 }
-                // 体温・血圧の許容外で中断した自動点呼は、中断した時点 (自己申告の段) から遠隔点呼として続ける
-                // (運行管理者が確かめてから切り替える。ユーザー決定 2026-12-14。Refs ippoan/alc-app#676)
-                let vitals = interrupted_for_vitals(&cur);
-                let to = if vitals.is_some() {
+                // 体温・血圧の許容外で中断した自動点呼は、中断した時点 (自己申告の段) から**自動点呼のまま**続ける (遠隔点呼へは
+                // 切り替えない。切り替えはキオスクの「遠隔点呼へ移行」= escalate-remote。ユーザー決定 2026-12-14。Refs alc-app#676)
+                let to = if interrupted_for_vitals(&cur).is_some() {
                     "self_declaration_pending"
                 } else {
                     resume_to(&cur)
@@ -2439,26 +2549,6 @@ async fn resume_handler(
                     ],
                 )
                 .await?;
-                // 同じ transaction で遠隔点呼へ切り替える (escalate-remote と同じ文。切り替えた後の安全判定は体温・血圧で
-                // 中断しない: [`SafetyJudgment::excuse_vitals`])
-                let (s, event) = match vitals {
-                    Some(reason) => {
-                        let reason = reason.to_owned();
-                        let s = one(
-                            tx,
-                            sql::ESCALATE,
-                            &[
-                                (&reason, Type::TEXT),
-                                (&id, Type::UUID),
-                                (&tenant_id, Type::UUID),
-                            ],
-                        )
-                        .await?;
-                        let event = escalated_event(tx, &s, &reason, at).await?;
-                        (s, Some(event))
-                    }
-                    None => (s, None),
-                };
                 // 再開先がアルコールの段の前で、測定が有効時間を過ぎていれば体温・血圧の測り直しから
                 let s = back_to_medical_if_expired(tx, s, at).await?;
                 // 再開のたびに 1 行 (書けなければ再開ごと戻す)
@@ -2474,7 +2564,7 @@ async fn resume_handler(
                     },
                 )
                 .await?;
-                Ok(Flow::Session(Box::new(s), event))
+                Ok(Flow::Session(Box::new(s), None))
             })
         },
     )
