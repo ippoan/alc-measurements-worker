@@ -704,12 +704,30 @@ async fn post_operation_report_and_webhook() {
         "https://audio.example.invalid/a.webm"
     );
     assert!(records(id.parse().unwrap()).await.is_empty());
+    // 運行報告の後に、判定待ちになった遠隔点呼の着信 (IT点呼 の着信と同じ形)
     let ev = events(&app);
-    assert_eq!(ev.len(), 1);
+    assert_eq!(ev.len(), 2);
     assert_eq!(ev[0].0, "report_submitted");
     assert_eq!(ev[0].1["data"]["vehicle_road_status"], "異常なし");
     assert_eq!(ev[0].1["timestamp"], "2026-10-22T22:00:00Z");
-    // 二度目は状態が違う
+    assert_eq!(ev[1].0, "remote_tenko_pending");
+    assert_eq!(
+        ev[1].1,
+        json!({
+            "event": "remote_tenko_pending",
+            "timestamp": s["started_at"],
+            "tenant_id": t,
+            "data": {
+                "session_id": id,
+                "employee_id": emp,
+                "employee_name": "点呼 二郎",
+                "tenko_type": "post_operation",
+                "started_at": s["started_at"],
+                "location": "本社",
+            }
+        })
+    );
+    // 二度目は状態が違う (400。知らせも渡さない)
     assert_eq!(
         send(
             &app,
@@ -723,6 +741,7 @@ async fn post_operation_report_and_webhook() {
         400
     );
 
+    assert!(events(&app).is_empty());
     let gone = format!("/api/tenko/sessions/{}/report", Uuid::new_v4());
     assert_eq!(
         send(
@@ -3012,6 +3031,18 @@ async fn judgment_closes_pending_and_writes_record() {
     );
     assert!(c["instruction_confirmed_at"].is_string());
     assert!(records(pre).await.is_empty());
+    // 判定待ちになった遠隔点呼の着信を 1 回渡す
+    let ev = events(&app);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].0, "remote_tenko_pending");
+    assert_eq!(
+        (
+            ev[0].1["data"]["session_id"].clone(),
+            ev[0].1["data"]["employee_name"].clone(),
+            ev[0].1["data"]["tenko_type"].clone()
+        ),
+        (json!(pre), json!("遠隔 太郎"), json!("pre_operation"))
+    );
 
     // 判定待ちは乗務員の側から中断・自己再開できない (取り消しは遠隔点呼なら下の
     // remote_judgment_pending_can_be_cancelled_by_driver)
@@ -3069,6 +3100,30 @@ async fn judgment_closes_pending_and_writes_record() {
         hash,
         &format!("{:x}", Sha256::digest(data.to_string().as_bytes()))
     );
+    // 判定の結果を知らせる (NG も。判定した人の名前・理由・代替措置つき)
+    let ev = events(&app);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].0, "tenko_judged");
+    assert_eq!(
+        ev[0].1,
+        json!({
+            "event": "tenko_judged",
+            "timestamp": "2026-10-22T22:00:00Z",
+            "tenant_id": t,
+            "data": {
+                "session_id": pre,
+                "employee_id": emp,
+                "employee_name": "遠隔 太郎",
+                "tenko_type": "pre_operation",
+                "tenko_method": "遠隔点呼",
+                "judgment": "ng",
+                "judged_by_name": "判定 管理者",
+                "judgment_method": null,
+                "reason": "通話で確認",
+                "alternative_measure": "交代",
+            }
+        })
+    );
     // 記録の後は押し直せない
     let again = send_h(
         &app,
@@ -3084,6 +3139,7 @@ async fn judgment_closes_pending_and_writes_record() {
         (409, json!({ "error": "already_recorded" }))
     );
     assert_eq!(records(pre).await.len(), 1);
+    assert!(events(&app).is_empty());
 
     // IT点呼の判定待ちは運行管理者の鍵で、確認の方法を付けて閉じる
     let key = [("X-Device-Role", "device-tenko-manager")];
@@ -3102,6 +3158,26 @@ async fn judgment_closes_pending_and_writes_record() {
         (json!("completed"), json!("it"))
     );
     assert_eq!(records(it).await[0].1, "IT点呼");
+    // 400 は知らせず、閉じた判定だけ 1 回 (OK・確認の方法つき)
+    let ev = events(&app);
+    assert_eq!(ev.len(), 1);
+    let d = &ev[0].1["data"];
+    assert_eq!(
+        (
+            ev[0].0.as_str(),
+            d["tenko_method"].clone(),
+            d["judgment"].clone(),
+            d["judgment_method"].clone(),
+            d["judged_by_name"].clone()
+        ),
+        (
+            "tenko_judged",
+            json!("IT点呼"),
+            json!("ok"),
+            json!("it"),
+            json!("判定 管理者")
+        )
+    );
     // 1 件: 閉じたセッションは判定付きで読める。無い id なら 404
     let one = send(&app, "GET", &format!("/api/tenko/sessions/{it}"), t, None).await;
     assert_eq!(
@@ -6908,4 +6984,185 @@ async fn other_cancel_keeps_schedule_consumed() {
     cancel(&app, t, &id, "運行管理者がキャンセル").await;
     assert_eq!(schedule_consumption(sch).await, (true, Some(id_uuid)));
     assert_eq!(start_scheduled(&app, t, sch, emp).await.status, 404);
+}
+
+/// 点呼通知の 2 種類 (Refs yhonda-ohishi-alc/alc-app#676): 遠隔点呼の着信 `remote_tenko_pending` は遠隔点呼を判定待ちに
+/// したときだけ (切り替えた対面点呼・dev の要求では渡さない)。判定の結果 `tenko_judged` は判定前が IT点呼・遠隔点呼の
+/// ときだけ、先に閉じた記録への判定 (記録が無くても判定した人の名前つき) でも渡す。400 と通常点呼の判定では渡さない
+#[tokio::test]
+async fn remote_pending_and_judged_notices() {
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "通知 三郎").await;
+    let judge = manager(t, "manager").await;
+    let vehicle = ("vehicle_number", "'品川 100 あ 12-34'");
+    let confirm = |id: Uuid| format!("/api/tenko/sessions/{id}/instruction-confirm");
+    let u = |id: Uuid| format!("/api/tenko/sessions/{id}/judgment");
+    let dev = [("X-Device-Dev", "1")];
+
+    // 切り替えた対面点呼 (通常点呼 + 予定) も判定待ちになるが、遠隔点呼でないので着信は渡さない
+    let sch = schedule(t, emp, "pre_operation", Some("安全運転")).await;
+    let schedule_id = format!("'{sch}'");
+    let switched = sess(
+        t,
+        emp,
+        "pre_operation",
+        "通常点呼",
+        "instruction_pending",
+        &[vehicle, ("schedule_id", &schedule_id)],
+    )
+    .await;
+    let got = send(&app, "PUT", &confirm(switched), t, None).await;
+    assert_eq!(
+        (got.status, got.json()["status"].clone()),
+        (200, json!("judgment_pending"))
+    );
+    assert!(events(&app).is_empty());
+
+    // dev の要求は遠隔点呼を判定待ちにしても渡さない
+    let dev_remote = sess(
+        t,
+        emp,
+        "pre_operation",
+        "遠隔点呼",
+        "instruction_pending",
+        &[vehicle, ("is_dev", "true")],
+    )
+    .await;
+    let got = send_h(&app, "PUT", &confirm(dev_remote), t, &dev, None).await;
+    assert_eq!(
+        (got.status, got.json()["status"].clone()),
+        (200, json!("judgment_pending"))
+    );
+    assert!(events(&app).is_empty());
+    // dev の判定も渡さない
+    let mut dev_admin = admin_headers();
+    dev_admin.push(("X-Device-Dev", "1"));
+    let ok = json!({ "judgment": "ok", "judged_by_employee_id": judge });
+    let got = send_h(
+        &app,
+        "POST",
+        &u(dev_remote),
+        t,
+        &dev_admin,
+        Some(ok.clone()),
+    )
+    .await;
+    assert_eq!(got.status, 200);
+    assert!(events(&app).is_empty());
+
+    // 押し直し (既に判定待ち) は 400 で渡さない
+    let remote = sess(
+        t,
+        emp,
+        "pre_operation",
+        "遠隔点呼",
+        "instruction_pending",
+        &[vehicle],
+    )
+    .await;
+    assert_eq!(
+        send(&app, "PUT", &confirm(remote), t, None).await.status,
+        200
+    );
+    assert_eq!(events(&app)[0].0, "remote_tenko_pending");
+    assert_eq!(
+        send(&app, "PUT", &confirm(remote), t, None).await.status,
+        400
+    );
+    assert!(events(&app).is_empty());
+
+    // 判定の 400 (NG に代替措置が無い) は渡さない
+    let ng_without_measure =
+        json!({ "judgment": "ng", "judged_by_employee_id": judge, "reason": "体調" });
+    let got = send_h(
+        &app,
+        "POST",
+        &u(remote),
+        t,
+        &admin_headers(),
+        Some(ng_without_measure),
+    )
+    .await;
+    assert_eq!(got.status, 400);
+    assert!(events(&app).is_empty());
+
+    // 通常点呼の判定は渡さない
+    let normal = sess(t, emp, "pre_operation", "通常点呼", "completed", &[]).await;
+    let got = send_h(
+        &app,
+        "POST",
+        &u(normal),
+        t,
+        &admin_headers(),
+        Some(ok.clone()),
+    )
+    .await;
+    assert_eq!(got.status, 200);
+    assert!(events(&app).is_empty());
+
+    // 先に閉じた IT点呼 (記録なし) への判定も渡す。判定した人の名前は記録が無くても引ける
+    let it = sess(t, emp, "pre_operation", "IT点呼", "completed", &[]).await;
+    let ng = json!({ "judgment": "ng", "judged_by_employee_id": judge, "reason": " 酒気 ", "method": "in_person", "alternative_measure": "交代" });
+    let got = send_h(&app, "POST", &u(it), t, &admin_headers(), Some(ng)).await;
+    assert_eq!(got.status, 200);
+    let ev = events(&app);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(
+        ev[0].1,
+        json!({
+            "event": "tenko_judged",
+            "timestamp": "2026-10-22T22:00:00Z",
+            "tenant_id": t,
+            "data": {
+                "session_id": it,
+                "employee_id": emp,
+                "employee_name": "通知 三郎",
+                "tenko_type": "pre_operation",
+                "tenko_method": "IT点呼",
+                "judgment": "ng",
+                "judged_by_name": "判定 管理者",
+                "judgment_method": "in_person",
+                "reason": "酒気",
+                "alternative_measure": "交代",
+            }
+        })
+    );
+
+    // 乗務員が取り消した遠隔点呼 (記録あり) への後からの判定も渡す
+    let cancelled = sess(t, emp, "pre_operation", "遠隔点呼", "judgment_pending", &[]).await;
+    let got = send(
+        &app,
+        "POST",
+        &format!("/api/tenko/sessions/{cancelled}/cancel"),
+        t,
+        Some(json!({ "reason": "通話に出なかった" })),
+    )
+    .await;
+    assert_eq!(got.status, 200);
+    assert!(events(&app).is_empty());
+    let got = send_h(&app, "POST", &u(cancelled), t, &admin_headers(), Some(ok)).await;
+    assert_eq!(got.status, 200);
+    let ev = events(&app);
+    assert_eq!(ev.len(), 1);
+    let d = &ev[0].1["data"];
+    assert_eq!(
+        (
+            ev[0].0.as_str(),
+            d["tenko_method"].clone(),
+            d["judgment"].clone(),
+            d["judged_by_name"].clone(),
+            d["reason"].clone(),
+            d["alternative_measure"].clone()
+        ),
+        (
+            "tenko_judged",
+            json!("遠隔点呼"),
+            json!("ok"),
+            json!("判定 管理者"),
+            Value::Null,
+            Value::Null
+        )
+    );
+    assert_logs_clean(&app, &[t.to_string(), judge.to_string()]);
 }

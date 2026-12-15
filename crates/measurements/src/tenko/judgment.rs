@@ -14,6 +14,8 @@
 //! - **判定は毎回、点呼の最新の記録に紐づく表 `tenko_record_judgments` に 1 行追記する** (alc-migrations 220。追記だけで
 //!   書き換え不可)。自動で中止した記録にも、後から入れた判定と代替措置が残り、判定の履歴になる。記録がまだ無ければ足さない
 //! - **従事できない (`ng`) は理由と代替措置が必須** (業務前 二十 タ。無い・空白だけなら 400)
+//! - **判定前の点呼方法が IT点呼 か遠隔点呼なら、判定の結果 ([`TENKO_JUDGED`]) を知らせる** (上の 2 経路とも。OK も NG も。
+//!   409・400 では渡さない)。commit の後に [`super::fire::PendingFire`] で ippoan/alc-tenko-worker へ渡す (dev の要求は渡さない)
 //!
 //! 血圧の記録が足りず対面点呼へ切り替えたセッションは、会った運行管理者の所属 ([`office_scope`]) で点呼の方法を決める。
 //! 点呼の営業所は車両で決まる。手で選んだ所属 (セッションの車両番号を車両マスタ `maintenance_vehicles` の登録番号と照合)
@@ -30,24 +32,29 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use chrono::{DateTime, Utc};
 use const_format::concatcp;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_postgres::types::Type;
 use uuid::Uuid;
 
+use super::fire::Event;
 use super::flow::{
-    beyond_prod_manager, clean, fetch, is_in_person_switched, one, prod_manager_key, run, Arg,
+    beyond_prod_manager, clean, fetch, is_in_person_switched, now, one, prod_manager_key, run, Arg,
     Flow, JUDGMENT_PENDING, REMOTE,
 };
 use super::normal::TENKO_METHOD_IT;
-use super::record::{write_record, TenkoSession, RETURNING_SESSION};
+use super::record::{employee_name, write_record, TenkoSession, RETURNING_SESSION};
 use crate::AppState;
 
 /// 確認の方法: 通話で確認 (IT点呼 の判定)
 pub const JUDGMENT_METHOD_IT: &str = "it";
 /// 確認の方法: 本人が来て対面で確認した
 pub const JUDGMENT_METHOD_IN_PERSON: &str = "in_person";
+
+/// IT点呼・遠隔点呼の運行管理者の判定の結果の種類 (受け手は alc-tenko-worker。メールだけで知らせる)
+pub const TENKO_JUDGED: &str = "tenko_judged";
 
 /// 対面の範囲: 車両と同じ営業所の運行管理者が対面で確認した (点呼方法は `通常点呼` のまま)
 pub const SCOPE_SAME_OFFICE: &str = "same_office";
@@ -99,13 +106,16 @@ pub mod sql {
          WHERE session_id = $1 AND tenant_id = $2 AND record_data ->> 'manager_judgment' IS NOT NULL)";
 
     /// 点呼の最新の記録に判定を 1 行追記する (alc-migrations 220。記録がまだ無ければ何もしない)。判定した人の氏名は
-    /// その時点の写し。$1 tenant_id / $2 session_id / $3 judgment / $4 理由 / $5 代替措置 / $6 確認の方法 / $7 判定した人
-    pub const APPEND_RECORD_JUDGMENT: &str = "INSERT INTO alc_api.tenko_record_judgments \
-         (tenant_id, record_id, judgment, reason, alternative_measure, method, judged_by, judged_by_name) \
-         SELECT $1, r.id, $3, $4, $5, $6, $7, \
-             COALESCE((SELECT e.name FROM alc_api.employees e WHERE e.tenant_id = $1 AND e.id = $7), '') \
-         FROM alc_api.tenko_records r WHERE r.tenant_id = $1 AND r.session_id = $2 \
-         ORDER BY r.recorded_at DESC LIMIT 1";
+    /// その時点の写し (引けなければ空)。記録の有無によらず、その氏名を 1 行返す (判定の結果の知らせに使う)。
+    /// $1 tenant_id / $2 session_id / $3 judgment / $4 理由 / $5 代替措置 / $6 確認の方法 / $7 判定した人
+    pub const APPEND_RECORD_JUDGMENT: &str = "WITH n AS (SELECT COALESCE((SELECT e.name FROM alc_api.employees e \
+             WHERE e.tenant_id = $1 AND e.id = $7), '') AS name), \
+         ins AS (INSERT INTO alc_api.tenko_record_judgments \
+             (tenant_id, record_id, judgment, reason, alternative_measure, method, judged_by, judged_by_name) \
+             SELECT $1, r.id, $3, $4, $5, $6, $7, n.name \
+             FROM alc_api.tenko_records r, n WHERE r.tenant_id = $1 AND r.session_id = $2 \
+             ORDER BY r.recorded_at DESC LIMIT 1) \
+         SELECT name FROM n";
 
     /// 在籍の社員の役割 (判定した運行管理者の検査)。$1 tenant_id / $2 employee_id
     pub const JUDGE_ROLE: &str =
@@ -256,6 +266,43 @@ async fn scope_handler(
     .await
 }
 
+/// 判定の結果を知らせる点呼方法か (判定前のセッションの値で見る): IT点呼 と遠隔点呼だけ
+pub fn notifies_judgment(tenko_method: &str) -> bool {
+    tenko_method == TENKO_METHOD_IT || tenko_method == REMOTE
+}
+
+/// 判定の結果の本文 (webhook と同じ形: `event`・`timestamp` = 判定の時刻・`tenant_id`・`data`)。`s` は判定を書いた後の
+/// セッション (点呼方法は対面へ切り替えた結果を載せる)。`reason`・`alternative_measure` は空白を除いた値
+pub fn judged_event(
+    s: &TenkoSession,
+    employee_name: Option<String>,
+    judged_by_name: String,
+    reason: &Option<String>,
+    alternative_measure: &Option<String>,
+    at: DateTime<Utc>,
+) -> Event {
+    Event::new(
+        TENKO_JUDGED,
+        json!({
+            "event": TENKO_JUDGED,
+            "timestamp": at,
+            "tenant_id": s.tenant_id,
+            "data": {
+                "session_id": s.id,
+                "employee_id": s.employee_id,
+                "employee_name": employee_name.unwrap_or_default(),
+                "tenko_type": s.tenko_type,
+                "tenko_method": s.tenko_method,
+                "judgment": s.manager_judgment,
+                "judged_by_name": judged_by_name,
+                "judgment_method": s.manager_judgment_method,
+                "reason": reason,
+                "alternative_measure": alternative_measure,
+            }
+        }),
+    )
+}
+
 /// 判定の確認の方法を、そのセッションで受けてよいか (rust の `judgment_method_acceptable`)
 pub fn judgment_method_acceptable(session: &TenkoSession, method: Option<&str>) -> bool {
     // 対面点呼へ切り替えたセッションは対面で確認するので、方法は省略か `in_person` だけ
@@ -297,6 +344,7 @@ async fn judgment_handler(
     }
     let dev = slot.get();
     let prod_manager = prod_manager_key(&slot, admin);
+    let at = now(&state);
     run(
         state,
         tenant_id,
@@ -372,8 +420,12 @@ async fn judgment_handler(
                     )
                     .await?;
                     write_record(tx, &s).await?;
-                    append_record_judgment(tx, &s, &body, &reason, &alternative_measure).await?;
-                    return Ok(Flow::Session(Box::new(s), None));
+                    let judge =
+                        append_record_judgment(tx, &s, &body, &reason, &alternative_measure)
+                            .await?;
+                    let events =
+                        judged(tx, &cur, &s, judge, &reason, &alternative_measure, at).await?;
+                    return Ok(Flow::Session(Box::new(s), events));
                 }
                 let recorded: bool = tx
                     .query_typed_one(
@@ -390,34 +442,140 @@ async fn judgment_handler(
                 }
                 let s = one(tx, sql::MANAGER_JUDGMENT, &args).await?;
                 // 先に閉じた記録 (自動の中止など) にも、後から入れた判定と代替措置を追記で残す
-                append_record_judgment(tx, &s, &body, &reason, &alternative_measure).await?;
-                Ok(Flow::Session(Box::new(s), None))
+                let judge =
+                    append_record_judgment(tx, &s, &body, &reason, &alternative_measure).await?;
+                let events = judged(tx, &cur, &s, judge, &reason, &alternative_measure, at).await?;
+                Ok(Flow::Session(Box::new(s), events))
             })
         },
     )
     .await
 }
 
-/// 判定を点呼の最新の記録に 1 行追記する ([`sql::APPEND_RECORD_JUDGMENT`])。確認の方法は判定を書いた後のセッションの値
+/// 判定前のセッション `cur` が IT点呼・遠隔点呼なら、判定の結果の知らせ ([`judged_event`]。乗務員の名前を引く)
+async fn judged(
+    tx: &TenantTx<'_>,
+    cur: &TenkoSession,
+    s: &TenkoSession,
+    judged_by_name: String,
+    reason: &Option<String>,
+    alternative_measure: &Option<String>,
+    at: DateTime<Utc>,
+) -> Result<Vec<Event>, tokio_postgres::Error> {
+    if !notifies_judgment(&cur.tenko_method) {
+        return Ok(Vec::new());
+    }
+    let name = employee_name(tx, s.tenant_id, s.employee_id).await?;
+    Ok(vec![judged_event(
+        s,
+        name,
+        judged_by_name,
+        reason,
+        alternative_measure,
+        at,
+    )])
+}
+
+/// 判定を点呼の最新の記録に 1 行追記する ([`sql::APPEND_RECORD_JUDGMENT`])。確認の方法は判定を書いた後のセッションの値。
+/// 判定した人の氏名 (追記に写したもの。引けなければ空) を返す
 async fn append_record_judgment(
     tx: &TenantTx<'_>,
     s: &TenkoSession,
     body: &ManagerJudgment,
     reason: &Option<String>,
     alternative_measure: &Option<String>,
-) -> Result<(), tokio_postgres::Error> {
-    tx.execute_typed(
-        sql::APPEND_RECORD_JUDGMENT,
-        &[
-            (&s.tenant_id, Type::UUID),
-            (&s.id, Type::UUID),
-            (&body.judgment, Type::TEXT),
-            (reason, Type::TEXT),
-            (alternative_measure, Type::TEXT),
-            (&s.manager_judgment_method, Type::TEXT),
-            (&body.judged_by_employee_id, Type::UUID),
-        ],
-    )
-    .await?;
-    Ok(())
+) -> Result<String, tokio_postgres::Error> {
+    let row = tx
+        .query_typed_one(
+            sql::APPEND_RECORD_JUDGMENT,
+            &[
+                (&s.tenant_id, Type::UUID),
+                (&s.id, Type::UUID),
+                (&body.judgment, Type::TEXT),
+                (reason, Type::TEXT),
+                (alternative_measure, Type::TEXT),
+                (&s.manager_judgment_method, Type::TEXT),
+                (&body.judged_by_employee_id, Type::UUID),
+            ],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notifies_only_it_and_remote() {
+        assert!(notifies_judgment("IT点呼"));
+        assert!(notifies_judgment("遠隔点呼"));
+        assert!(!notifies_judgment("通常点呼"));
+        assert!(!notifies_judgment("自動点呼"));
+    }
+
+    #[test]
+    fn judged_event_shape() {
+        // 受け手 (alc-tenko-worker) が読む欄を固定する
+        let mut s = super::super::record::tests::sample_session();
+        s.tenko_type = "pre_operation".into();
+        s.tenko_method = "遠隔点呼".into();
+        s.manager_judgment = Some("ng".into());
+        s.manager_judgment_method = Some("in_person".into());
+        let at = DateTime::parse_from_rfc3339("2026-12-15T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let e = judged_event(
+            &s,
+            Some("点呼 太郎".into()),
+            "判定 管理者".into(),
+            &Some("酒気".into()),
+            &Some("交代".into()),
+            at,
+        );
+        assert_eq!(e.event_type, "tenko_judged");
+        assert_eq!(
+            e.payload,
+            json!({
+                "event": "tenko_judged",
+                "timestamp": "2026-12-15T00:00:00Z",
+                "tenant_id": Uuid::nil(),
+                "data": {
+                    "session_id": Uuid::nil(),
+                    "employee_id": Uuid::nil(),
+                    "employee_name": "点呼 太郎",
+                    "tenko_type": "pre_operation",
+                    "tenko_method": "遠隔点呼",
+                    "judgment": "ng",
+                    "judged_by_name": "判定 管理者",
+                    "judgment_method": "in_person",
+                    "reason": "酒気",
+                    "alternative_measure": "交代",
+                }
+            })
+        );
+        // OK・確認の方法なし・名前が引けない: null と空文字
+        s.manager_judgment = Some("ok".into());
+        s.manager_judgment_method = None;
+        let e = judged_event(&s, None, String::new(), &None, &None, at);
+        let d = &e.payload["data"];
+        assert_eq!(
+            (
+                d["judgment"].clone(),
+                d["employee_name"].clone(),
+                d["judged_by_name"].clone(),
+                d["judgment_method"].clone(),
+                d["reason"].clone(),
+                d["alternative_measure"].clone()
+            ),
+            (
+                json!("ok"),
+                json!(""),
+                json!(""),
+                Value::Null,
+                Value::Null,
+                Value::Null
+            )
+        );
+    }
 }
