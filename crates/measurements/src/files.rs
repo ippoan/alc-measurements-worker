@@ -11,6 +11,10 @@
 //!   「運行の状況」の `report_vehicle_road_audio_url`、`driver_alternation` は「交替する運転者への通告」の
 //!   `report_driver_alternation_audio_url`。それ以外の `kind` は 404)。`Content-Type: audio/webm`。運行管理者の画面で再生する
 //!   (Refs yhonda-ohishi-alc/alc-app#676)。振る舞いは測定の顔写真と同じ
+//! - `GET /auth-log/{method}/{id}/photo` — 認証の履歴 (alc-vein-worker の `GET /vein/auth-log`) の 1 行の顔写真。`method` =
+//!   `vein` は指静脈の照合 (`vein_match_events.photo_url`)、`face` は顔認証 (`face_auth_events.photo_url`)、それ以外は 404。
+//!   どちらの表にも dev の列が無いので dev の軸では絞らない (`app.device_dev` を立てない)。運行管理者の画面が出す
+//!   (Refs yhonda-ohishi-alc/alc-app#676)。振る舞いは測定の顔写真と同じ
 //!
 //! どちらも `Cache-Control: private, max-age=3600`、本文は R2 のバイト列。測定を `tenant_id` 付きで取る →
 //! 無ければ 404、URL の列 (`face_photo_url` / `video_url`) が NULL でも 404 → URL から R2 のキーを取り出せなければ 500 →
@@ -154,6 +158,61 @@ pub fn router() -> Router<AppState> {
             "/tenko/sessions/{id}/report-audio/{kind}",
             get(get_report_audio),
         )
+        .route("/auth-log/{method}/{id}/photo", get(get_auth_log_photo))
+}
+
+/// 認証の履歴の `method` → 引く文 (表は固定の文から選ぶ。要求の値を SQL に入れない)。知らない `method` は None (= 404)
+fn auth_log_photo_sql(method: &str) -> Option<&'static str> {
+    match method {
+        "vein" => {
+            Some("SELECT photo_url FROM alc_api.vein_match_events WHERE id = $1 AND tenant_id = $2")
+        }
+        "face" => {
+            Some("SELECT photo_url FROM alc_api.face_auth_events WHERE id = $1 AND tenant_id = $2")
+        }
+        _ => None,
+    }
+}
+
+/// 認証の履歴の 1 行の顔写真の URL (行が無い・写真が無ければ None)。dev の軸は立てない (表に dev の列が無い)
+async fn auth_log_photo_url(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+    id: Uuid,
+    sql: &'static str,
+) -> Result<Option<String>, tokio_postgres::Error> {
+    pg.tenant_tx(tenant_id, move |tx| {
+        Box::pin(async move {
+            Ok(tx
+                .query_typed_opt(sql, &[(&id, Type::UUID), (&tenant_id, Type::UUID)])
+                .await?
+                .and_then(|r| r.get::<_, Option<String>>(0)))
+        })
+    })
+    .await
+}
+
+async fn get_auth_log_photo(
+    State(state): State<AppState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    Path((method, id)): Path<(String, Uuid)>,
+) -> Result<Response, StatusCode> {
+    let stage = "auth-log-photo";
+    let sql = auth_log_photo_sql(&method).ok_or(StatusCode::NOT_FOUND)?;
+    let Some(files) = state.files.clone() else {
+        (state.log)(&format!(
+            "measurements: {stage} failed: storage (unconfigured)"
+        ));
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let url = {
+        let mut pg = state.pg.lock().await;
+        auth_log_photo_url(&mut pg, tenant_id, id, sql)
+            .await
+            .map_err(|e| state.db_fail(stage, &e))?
+    }
+    .ok_or(StatusCode::NOT_FOUND)?;
+    respond(&state, &files, tenant_id, &url, Media::FacePhoto, stage).await
 }
 
 /// 運行報告の音声の `kind` → 引く文 (列名は固定の文から選ぶ。要求の値を SQL に入れない)。知らない `kind` は None (= 404)
@@ -542,6 +601,19 @@ mod tests {
             .contains("report_driver_alternation_audio_url"));
         for k in ["", "video", "report_vehicle_road_audio_url"] {
             assert_eq!(report_audio_sql(k), None);
+        }
+    }
+
+    #[test]
+    fn auth_log_photo_methods_are_vein_and_face() {
+        assert!(auth_log_photo_sql("vein")
+            .unwrap()
+            .contains("alc_api.vein_match_events"));
+        assert!(auth_log_photo_sql("face")
+            .unwrap()
+            .contains("alc_api.face_auth_events"));
+        for m in ["", "Vein", "fingerprint", "vein_match_events"] {
+            assert_eq!(auth_log_photo_sql(m), None);
         }
     }
 }
