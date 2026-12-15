@@ -46,6 +46,10 @@ pub struct Measurement {
     /// 途中でやめた測定 (status = `interrupted`) の理由。`cancel` = キャンセルした / `left` = 画面を離れた。
     /// NULL は中断していない (alc-migrations 232。Refs ippoan/alc-app#857)
     pub interrupt_reason: Option<String>,
+    /// 点呼に写した測定台の血圧の時刻 (業務前の自動点呼の `PUT …/medical` が写す。`tenko::flow`)。点呼の場で測った・
+    /// 写していない・古い行は NULL。画面が「写した血圧」と「その場で測った血圧」を見分けるため応答に出す。
+    /// 保存の口 (`POST`・`PUT`) の入力には無い
+    pub bp_measured_at: Option<DateTime<Utc>>,
 }
 
 impl TxOutput for Measurement {}
@@ -55,10 +59,11 @@ impl TxOutput for Measurement {}
 pub const MEASUREMENT_COLUMNS: &str = "id, tenant_id, employee_id, alcohol_level, result, device_use_count, \
      face_photo_url, video_url, measured_at, created_at, updated_at, status, \
      temperature, systolic, diastolic, pulse, medical_measured_at, face_verified, medical_manual_input, \
-     device_id, bp_excluded_at, bp_excluded_reason, bp_excluded_by_name, medical_skipped, interrupt_reason";
+     device_id, bp_excluded_at, bp_excluded_reason, bp_excluded_by_name, medical_skipped, interrupt_reason, \
+     bp_measured_at";
 
 /// [`MEASUREMENT_COLUMNS`] の列の数 (= その後ろに足した列の位置)
-pub const MEASUREMENT_COLUMN_COUNT: usize = 25;
+pub const MEASUREMENT_COLUMN_COUNT: usize = 26;
 
 impl Measurement {
     /// [`MEASUREMENT_COLUMNS`] の順で並んだ行から読む
@@ -89,6 +94,7 @@ impl Measurement {
             bp_excluded_by_name: r.get(22),
             medical_skipped: r.get(23),
             interrupt_reason: r.get(24),
+            bp_measured_at: r.get(25),
         }
     }
 }

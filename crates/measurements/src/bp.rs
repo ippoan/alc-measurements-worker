@@ -286,6 +286,7 @@ mod tests {
             bp_excluded_by_name: None,
             medical_skipped: None,
             interrupt_reason: None,
+            bp_measured_at: None,
         }
     }
 

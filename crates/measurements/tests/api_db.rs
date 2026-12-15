@@ -11,11 +11,12 @@ use support::*;
 use uuid::Uuid;
 
 /// rust の `Measurement` の JSON の key (応答の形。rust の mock テストの一覧と同じ)
-const MEASUREMENT_KEYS: [&str; 25] = [
+const MEASUREMENT_KEYS: [&str; 26] = [
     "alcohol_value",
     "bp_excluded_at",
     "bp_excluded_by_name",
     "bp_excluded_reason",
+    "bp_measured_at",
     "created_at",
     "device_id",
     "device_use_count",
@@ -1160,6 +1161,88 @@ async fn test_alcohol_value_over_zero_is_saved_as_detected() {
             "measurements: alcohol detected: result normal rewritten to over",
             "measurements: alcohol detected: result pass rewritten to fail",
             "measurements: alcohol detected: result normal rewritten to over",
+        ]
+    );
+}
+
+/// 点呼に写した測定台の血圧の時刻 `bp_measured_at` は一覧・1 件の応答に出る (写していない行は null)。
+/// 保存の口 (`POST`・`PUT`) の本文からは入らない (写すのは点呼の `PUT …/medical` だけ)。Refs yhonda-ohishi-alc/alc-app#676
+#[tokio::test]
+async fn test_bp_measured_at_in_list_and_get() {
+    let app = app().await;
+    let tenant = tenant().await;
+    let emp = employee(tenant, "運行者", "BM1").await;
+
+    // 本文に bp_measured_at を付けても入らない (作成・更新とも)
+    let mut body = measurement_body(emp, "pass", "2026-12-14T00:00:00Z", false, None);
+    body["bp_measured_at"] = json!("2026-12-13T23:00:00Z");
+    let res = call(&app, "POST", "/api/measurements", Some(tenant), Some(body)).await;
+    assert_eq!(res.status, 201);
+    let copied = res.json();
+    assert!(copied["bp_measured_at"].is_null());
+    let copied_id = copied["id"].as_str().unwrap().to_string();
+    let put = put_measurement_ok(
+        &app,
+        tenant,
+        &copied_id,
+        &json!({ "bp_measured_at": "2026-12-13T23:00:00Z" }),
+    )
+    .await;
+    assert!(put["bp_measured_at"].is_null());
+
+    // 点呼が写した血圧の時刻 (点呼の流れが書く列) を入れた行と、入れていない行
+    admin()
+        .await
+        .execute(
+            "UPDATE alc_api.measurements SET bp_measured_at = '2026-12-13T22:30:00Z' WHERE id = $1",
+            &[&Uuid::parse_str(&copied_id).unwrap()],
+        )
+        .await
+        .unwrap();
+    let measured = post_measurement(&app, tenant, emp, "pass", "2026-12-14T01:00:00Z", false).await;
+    let measured_id = measured["id"].as_str().unwrap().to_string();
+
+    // 1 件
+    let got = |id: String| {
+        let app = &app;
+        async move {
+            let res = call(
+                app,
+                "GET",
+                &format!("/api/measurements/{id}"),
+                Some(tenant),
+                None,
+            )
+            .await;
+            assert_eq!(res.status, 200);
+            res.json()
+        }
+    };
+    let one = got(copied_id.clone()).await;
+    assert_eq!(keys(&one), measurement_keys());
+    assert_eq!(one["bp_measured_at"], "2026-12-13T22:30:00Z");
+    assert!(got(measured_id.clone()).await["bp_measured_at"].is_null());
+
+    // 一覧 (measured_at の新しい順)
+    let res = call(&app, "GET", "/api/measurements", Some(tenant), None).await;
+    assert_eq!(res.status, 200);
+    let list = res.json();
+    let rows: Vec<(String, Value)> = list["measurements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                m["id"].as_str().unwrap().to_string(),
+                m["bp_measured_at"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (measured_id, Value::Null),
+            (copied_id, json!("2026-12-13T22:30:00Z")),
         ]
     );
 }
