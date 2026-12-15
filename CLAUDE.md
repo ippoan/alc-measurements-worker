@@ -169,6 +169,8 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
   `PUT …/medical` と同じ引き) と体温の基準値 `temperature_baseline` (`{"baseline","tolerance"}` か null) を足す。それ以外の status・種類・他の口では欄を出さない (`TenkoSession` には足さない。応答型 `SessionWithStandBp` で包む。Refs ippoan/alc-app#987)。
 - 点呼の webhook は送らない: `PendingFire` を応答の extension に入れ、`src/lib.rs` が `wait_until` で alc-tenko-worker の
   `/internal/webhooks/fire` へ渡す (Service Binding `ALC_TENKO`。本番 `alc-tenko`・staging `alc-tenko-staging`)。dev の要求は渡さない。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 68・api_db 16・files_db 22・normal_tenko_db 30・alert_db 33・deferred_tenko_db 14・bp_db 14・report_db 17・bp_settings_db 22・upload_db 2・tenko_flow_db 48) はテストを足したら上げる。
+  点呼通知 (Refs yhonda-ohishi-alc/alc-app#676): 遠隔点呼を指示の確認・運行報告で判定待ちにしたら `remote_tenko_pending` (`it_tenko_pending` と同じ本文。`tenko::normal::pending_event`。切り替えた対面点呼・押し直しの 400 では渡さない)。
+  判定前が IT点呼・遠隔点呼の判定 (判定待ちを閉じる・先に閉じた記録への判定の両方。OK も NG も) は `tenko_judged` (`data`: session_id・employee_id・employee_name・tenko_type・tenko_method・judgment・judged_by_name・judgment_method・reason・alternative_measure。`judgment::judged_event`)。
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 72・api_db 16・files_db 22・normal_tenko_db 30・alert_db 33・deferred_tenko_db 14・bp_db 14・report_db 17・bp_settings_db 22・upload_db 2・tenko_flow_db 49) はテストを足したら上げる。
 - public repo: ホスト名・account ID・tenant UUID・Hyperdrive の設定の ID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-trouble-worker と同じ rev)。

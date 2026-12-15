@@ -44,6 +44,10 @@ pub const TENKO_METHOD_IT: &str = "IT点呼";
 /// IT点呼 の着信 (判定待ちの IT点呼 を新しく作った) の種類。alc-tenko-worker はメールだけで知らせる
 pub const IT_TENKO_PENDING: &str = "it_tenko_pending";
 
+/// 遠隔点呼の着信 (乗務員の側が終わって判定待ちになった。[`super::flow`] の指示の確認・運行報告の口) の種類。
+/// 本文は [`IT_TENKO_PENDING`] と同じ形 ([`pending_event`])。alc-tenko-worker はメールだけで知らせる
+pub const REMOTE_TENKO_PENDING: &str = "remote_tenko_pending";
+
 /// 結果で決まった status を、点呼方法で読み替える (IT点呼の完了は判定待ち)
 pub fn session_status<'a>(closed: &'a str, tenko_method: &str) -> &'a str {
     if closed == "completed" && tenko_method == TENKO_METHOD_IT {
@@ -242,12 +246,13 @@ pub async fn existing_session_id(
         .map(|(id, _)| id))
 }
 
-/// IT点呼 の着信の本文 (webhook と同じ形: `event`・`timestamp`・`tenant_id`・`data`)。時刻は点呼の開始 (無ければ `null`)
-pub fn it_pending_event(s: &TenkoSession, employee_name: Option<String>) -> Event {
+/// 判定待ちの着信の本文 (webhook と同じ形: `event`・`timestamp`・`tenant_id`・`data`)。`kind` は
+/// [`IT_TENKO_PENDING`] か [`REMOTE_TENKO_PENDING`]。時刻は点呼の開始 (無ければ `null`)
+pub fn pending_event(kind: &'static str, s: &TenkoSession, employee_name: Option<String>) -> Event {
     Event::new(
-        IT_TENKO_PENDING,
+        kind,
         json!({
-            "event": IT_TENKO_PENDING,
+            "event": kind,
             "timestamp": s.started_at,
             "tenant_id": s.tenant_id,
             "data": {
@@ -264,7 +269,7 @@ pub fn it_pending_event(s: &TenkoSession, employee_name: Option<String>) -> Even
 
 /// 点呼セッションを作ってその id を返す。作られなかったとき (記録済みの再送、または結果が点呼にならない測定) は、
 /// 同じ測定に既にある session の id を引き直す (rust の `record_or_existing_session_id`)。
-/// 判定待ちの IT点呼 を今回作ったときだけ、着信の知らせ ([`it_pending_event`]) も返す
+/// 判定待ちの IT点呼 を今回作ったときだけ、着信の知らせ ([`pending_event`] の [`IT_TENKO_PENDING`]) も返す
 pub(crate) async fn record_or_existing_session_id(
     tx: &TenantTx<'_>,
     m: &Measurement,
@@ -277,7 +282,7 @@ pub(crate) async fn record_or_existing_session_id(
                 && session.status == super::flow::JUDGMENT_PENDING
             {
                 let name = employee_name(tx, session.tenant_id, session.employee_id).await?;
-                Some(it_pending_event(&session, name))
+                Some(pending_event(IT_TENKO_PENDING, &session, name))
             } else {
                 None
             };
@@ -325,5 +330,39 @@ mod tests {
         assert_eq!(session_status("completed", "IT点呼"), "judgment_pending");
         assert_eq!(session_status("cancelled", "IT点呼"), "cancelled");
         assert_eq!(session_status("completed", "通常点呼"), "completed");
+    }
+
+    #[test]
+    fn pending_events_share_the_body() {
+        // 受け手 (alc-tenko-worker) が読む欄: IT点呼 と遠隔点呼の着信は種類だけが違う
+        let mut s = super::super::record::tests::sample_session();
+        s.location = Some("本社".into());
+        let it = pending_event(IT_TENKO_PENDING, &s, Some("点呼 太郎".into()));
+        let remote = pending_event(REMOTE_TENKO_PENDING, &s, None);
+        assert_eq!(
+            (it.event_type, remote.event_type),
+            ("it_tenko_pending", "remote_tenko_pending")
+        );
+        assert_eq!(remote.payload["event"], "remote_tenko_pending");
+        assert_eq!(
+            it.payload,
+            json!({
+                "event": "it_tenko_pending",
+                "timestamp": "2026-09-12T01:00:00Z",
+                "tenant_id": Uuid::nil(),
+                "data": {
+                    "session_id": Uuid::nil(),
+                    "employee_id": Uuid::nil(),
+                    "employee_name": "点呼 太郎",
+                    "tenko_type": "normal",
+                    "started_at": "2026-09-12T01:00:00Z",
+                    "location": "本社",
+                }
+            })
+        );
+        // 名前が引けなければ空文字。ほかの欄は同じ
+        assert_eq!(remote.payload["data"]["employee_name"], "");
+        assert_eq!(remote.payload["timestamp"], it.payload["timestamp"]);
+        assert_eq!(remote.payload["data"]["location"], "本社");
     }
 }

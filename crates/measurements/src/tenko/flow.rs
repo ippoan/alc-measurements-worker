@@ -74,7 +74,7 @@ use tokio_postgres::{Error, Row};
 use uuid::Uuid;
 
 use super::fire::{Event, PendingFire};
-use super::normal::{TENKO_METHOD_IT, TENKO_METHOD_NORMAL};
+use super::normal::{pending_event, REMOTE_TENKO_PENDING, TENKO_METHOD_IT, TENKO_METHOD_NORMAL};
 use super::record::{
     close_with_record, employee_name, TenkoSession, MEASUREMENT_JOIN, RETURNING_SESSION,
     SESSION_COLUMNS,
@@ -1084,6 +1084,26 @@ pub fn finished_status(tenko_method: &str, schedule_id: Option<Uuid>) -> &'stati
     }
 }
 
+/// 遠隔点呼の着信 ([`REMOTE_TENKO_PENDING`]) を作るか: 遠隔点呼を判定待ちへ進めたときだけ。切り替えた対面点呼
+/// ([`is_in_person_switched`]) も判定待ちになるので、次の status だけでは決めない。押し直しは口が前の status の確認で
+/// 400 にするので、ここまで来ない (1 件 1 回)
+pub fn remote_pending(tenko_method: &str, next: &str) -> bool {
+    tenko_method == REMOTE && next == JUDGMENT_PENDING
+}
+
+/// [`remote_pending`] なら、判定待ちにしたセッション `s` の着信の本文 (乗務員の名前を引く)
+async fn remote_pending_event(
+    tx: &TenantTx<'_>,
+    tenko_method: &str,
+    s: &TenkoSession,
+) -> Result<Option<Event>, Error> {
+    if !remote_pending(tenko_method, &s.status) {
+        return Ok(None);
+    }
+    let name = employee_name(tx, s.tenant_id, s.employee_id).await?;
+    Ok(Some(pending_event(REMOTE_TENKO_PENDING, s, name)))
+}
+
 /// 運行管理者がこの中断を再開済みで、まだキオスクが続けていないか (再開した運行管理者の氏名があり、本人確認の方法が無い)。
 /// 子の点呼は親の再開の欄と今回の本人確認の方法を写して始まるので、子がまた中断すると未再開に見える (運行管理者の再開が
 /// 改めて要る。再開 [`sql::RESUME`] は本人確認の方法を消す)
@@ -1215,8 +1235,8 @@ pub fn beyond_prod_manager(prod_manager: bool, session: &TenkoSession) -> bool {
 
 /// 口の結果 (transaction の外へ持ち出す)
 pub enum Flow {
-    /// セッションを返す。webhook があれば応答の後に渡す (行は大きいので箱に入れる)
-    Session(Box<TenkoSession>, Option<Event>),
+    /// セッションを返す。webhook があれば応答の後に順に渡す (行は大きいので箱に入れる)
+    Session(Box<TenkoSession>, Vec<Event>),
     /// 1 件取得の応答 (結ぶ予定の血圧を足す。webhook は無い)
     Got(Box<SessionWithStandBp>),
     /// 中断した点呼から作った子の点呼 (`self-resume`。webhook は無い)
@@ -1471,7 +1491,7 @@ where
     };
     match flow {
         Ok(Flow::Session(s, event)) => {
-            let fire = PendingFire::new(&state, tenant_id, dev, event.into_iter().collect());
+            let fire = PendingFire::new(&state, tenant_id, dev, event);
             (fire.map(Extension), Json(s)).into_response()
         }
         Ok(Flow::Got(s)) => Json(s).into_response(),
@@ -1806,7 +1826,7 @@ async fn start_handler(
                     )
                     .await?;
                 }
-                Ok(Flow::Session(Box::new(s), None))
+                Ok(Flow::Session(Box::new(s), Vec::new()))
             })
         },
     )
@@ -1985,7 +2005,7 @@ async fn medical_handler(
                         .await;
                 }
                 let Some(reason) = escalate else {
-                    return Ok(Flow::Session(Box::new(s), None));
+                    return Ok(Flow::Session(Box::new(s), Vec::new()));
                 };
                 let reason = reason.to_owned();
                 let s = one(
@@ -2004,7 +2024,7 @@ async fn medical_handler(
                 } else {
                     None
                 };
-                Ok(Flow::Session(Box::new(s), event))
+                Ok(Flow::Session(Box::new(s), event.into_iter().collect()))
             })
         },
     )
@@ -2097,7 +2117,7 @@ async fn interrupt_by_judgment(
     });
     Ok(Flow::Session(
         Box::new(s),
-        Some(Event::new("tenko_interrupted", payload)),
+        vec![Event::new("tenko_interrupted", payload)],
     ))
 }
 
@@ -2188,7 +2208,7 @@ async fn escalate_from_vitals_interrupt(
         },
     )
     .await?;
-    Ok(Flow::Session(Box::new(s), Some(event)))
+    Ok(Flow::Session(Box::new(s), vec![event]))
 }
 
 async fn escalate_handler(
@@ -2236,7 +2256,7 @@ async fn escalate_handler(
                     ],
                 )
                 .await?;
-                Ok(Flow::Session(Box::new(s), None))
+                Ok(Flow::Session(Box::new(s), Vec::new()))
             })
         },
     )
@@ -2280,16 +2300,17 @@ async fn instruction_handler(
                     (&id, Type::UUID),
                     (&tenant_id, Type::UUID),
                 ];
-                // 判定待ちは記録を書かない (判定で書く)
+                // 判定待ちは記録を書かない (判定で書く)。遠隔点呼なら着信を知らせる
                 if next != "completed" {
                     let s = one(tx, sql::CONFIRM_INSTRUCTION, &args).await?;
-                    return Ok(Flow::Session(Box::new(s), None));
+                    let event = remote_pending_event(tx, &cur.tenko_method, &s).await?;
+                    return Ok(Flow::Session(Box::new(s), event.into_iter().collect()));
                 }
                 Ok(
                     match close_with_record(tx, one(tx, sql::CONFIRM_INSTRUCTION, &args), &log)
                         .await?
                     {
-                        Ok(s) => Flow::Session(Box::new(s), None),
+                        Ok(s) => Flow::Session(Box::new(s), Vec::new()),
                         Err(e) => Flow::Api(e),
                     },
                 )
@@ -2364,10 +2385,12 @@ async fn report_handler(
                         "driver_alternation_audio_url": body.driver_alternation_audio_url,
                     }
                 });
-                Ok(Flow::Session(
-                    Box::new(s),
-                    Some(Event::new("report_submitted", payload)),
-                ))
+                // 遠隔点呼を判定待ちにしたら、運行報告の後に着信も知らせる
+                let remote = remote_pending_event(tx, &cur.tenko_method, &s).await?;
+                let events = std::iter::once(Event::new("report_submitted", payload))
+                    .chain(remote)
+                    .collect();
+                Ok(Flow::Session(Box::new(s), events))
             })
         },
     )
@@ -2418,7 +2441,7 @@ async fn cancel_handler(
                                 )
                                 .await?;
                             }
-                            Flow::Session(Box::new(s), None)
+                            Flow::Session(Box::new(s), Vec::new())
                         }
                         Err(e) => Flow::Api(e),
                     },
@@ -2498,7 +2521,7 @@ async fn self_declaration_handler(
                         (&close, Type::BOOL),
                     ];
                     let s = one(tx, sql::UPDATE_SAFETY_JUDGMENT, &args).await?;
-                    return Ok(Flow::Session(Box::new(s), None));
+                    return Ok(Flow::Session(Box::new(s), Vec::new()));
                 }
                 interrupt_by_judgment(tx, tenant_id, id, judgment, None, false, at, &log).await
             })
@@ -2587,7 +2610,7 @@ async fn daily_inspection_handler(
                     } else {
                         s
                     };
-                    return Ok(Flow::Session(Box::new(s), None));
+                    return Ok(Flow::Session(Box::new(s), Vec::new()));
                 }
                 let s =
                     match close_with_record(tx, one(tx, sql::UPDATE_DAILY_INSPECTION, &args), &log)
@@ -2611,7 +2634,7 @@ async fn daily_inspection_handler(
                 });
                 Ok(Flow::Session(
                     Box::new(s),
-                    Some(Event::new("inspection_ng", payload)),
+                    vec![Event::new("inspection_ng", payload)],
                 ))
             })
         },
@@ -2682,7 +2705,7 @@ async fn carrying_items_handler(
                 .await?;
                 // アルコールの段の直前: 体温・血圧の測定が有効時間を過ぎていれば測り直しへ戻す
                 let s = back_to_medical_if_expired(tx, s, at).await?;
-                Ok(Flow::Session(Box::new(s), None))
+                Ok(Flow::Session(Box::new(s), Vec::new()))
             })
         },
     )
@@ -2739,7 +2762,7 @@ async fn interrupt_handler(
                 });
                 Ok(Flow::Session(
                     Box::new(s),
-                    Some(Event::new("tenko_interrupted", payload)),
+                    vec![Event::new("tenko_interrupted", payload)],
                 ))
             })
         },
@@ -2826,7 +2849,7 @@ async fn resume_handler(
                     },
                 )
                 .await?;
-                Ok(Flow::Session(Box::new(s), None))
+                Ok(Flow::Session(Box::new(s), Vec::new()))
             })
         },
     )
@@ -2899,7 +2922,7 @@ async fn close_interrupted_handler(
                     ],
                 )
                 .await?;
-                Ok(Flow::Session(Box::new(s), None))
+                Ok(Flow::Session(Box::new(s), Vec::new()))
             })
         },
     )
@@ -3233,7 +3256,7 @@ async fn vehicle_handler(
                     ],
                 )
                 .await?;
-                Ok(Flow::Session(Box::new(s), None))
+                Ok(Flow::Session(Box::new(s), Vec::new()))
             })
         },
     )
@@ -3243,6 +3266,20 @@ async fn vehicle_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_pending_only_when_remote_reaches_judgment() {
+        // 遠隔点呼を判定待ちへ進めたときだけ着信を作る。切り替えた対面点呼 (通常点呼 + 予定) も判定待ちになるが作らない
+        assert!(remote_pending(REMOTE, JUDGMENT_PENDING));
+        assert!(!remote_pending(REMOTE, "completed"));
+        assert!(!remote_pending(REMOTE, "instruction_pending"));
+        assert!(!remote_pending(TENKO_METHOD_NORMAL, JUDGMENT_PENDING));
+        assert!(!remote_pending(AUTO, "completed"));
+        assert_eq!(
+            finished_status(TENKO_METHOD_NORMAL, Some(Uuid::nil())),
+            JUDGMENT_PENDING
+        );
+    }
 
     #[test]
     fn stand_bp_preview_json_shape() {
