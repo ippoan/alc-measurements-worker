@@ -136,8 +136,8 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
   再開のたびに `tenko_resume_events` (alc-migrations 255。追記だけ。親に付ける) へ同じ transaction で 1 行 (`sql::INSERT_RESUME_EVENT`。
   kind = `manager`/`self`、`resume_to` は子が始める段 (有効時間切れで `medical_pending` へ戻した後)。書けなければ再開ごと失敗。認定要件 12)。
   `POST …/close-interrupted` (alc-migrations 262) は中断を「中断」のまま確定して運行管理者の確認待ちから外す (status は `interrupted` のまま、
-  `interrupt_closed_at`・`_by_user_id`・`_by_name`・`interrupt_close_reason` を書く。本文 `{reason?, closed_by_name?}`。認可と氏名は `resume` と同じ `manager_name`、
-  鍵で氏名なしは 400 `closed_by_name_required`。再開済み・子あり・終了済み・中断でないは 400 `session_not_closable`。webhook なし)。終了後は `resume`・`self-resume` を受けない。
+  `interrupt_closed_at`・`_by_user_id`・`_by_name`・`interrupt_close_reason` を書く。本文 `{reason?, closed_by_name?}`。認可と氏名は `resume` と同じ `manager_name` だが氏名は必須にしない
+  (席の鍵で無ければ NULL。画面は 1 クリック)。再開済み・子あり・終了済み・中断でないは 400 `session_not_closable`。webhook なし)。終了後は `resume`・`self-resume` を受けない。
   企業設定 `cancel` の許容幅外の中断は、中断と同時に `interrupt_closed_at` だけ入る (人・理由は NULL。ユーザー決定 2026-12-15)。
   一覧の要素と `GET /api/tenko/sessions/{id}` は `interrupted_stage` (中断した段 = `child_start` の status。`interrupted` でなければ null) を足す
   (`ListedSession`・`SessionWithStandBp`。`TenkoSession` には足さない = record_data は変わらない。携行品のマスタは要求ごとに 1 回だけ数える)。

@@ -9,7 +9,8 @@
 //!   `…/instruction-confirm`・`…/report`・`…/escalate-remote`、`POST …/cancel`・`…/interrupt`・`…/resume`・`…/self-resume`
 //! - `POST …/close-interrupted` — 中断した点呼を「中断」のまま確定して運行管理者の確認待ちから外す (alc-migrations 262。
 //!   status は `interrupted` のまま、時刻・終えた人・理由を書く。再開済み・子の点呼あり・終了済みは 400 `session_not_closable`。
-//!   終了後は `resume`・`self-resume` を受けない。認可と氏名の決め方は `resume` と同じ ([`manager_name`]))
+//!   終了後は `resume`・`self-resume` を受けない。認可と氏名の決め方は `resume` と同じ ([`manager_name`]) だが、氏名は必須に
+//!   しない (席の鍵で無ければ NULL。ユーザー決定 2026-12-15))
 //! - アルコールの段は [`super::alcohol`]、運行管理者の判定は [`super::judgment`]
 //! - 自己点検表の不足を埋める口と規則 (alc-migrations 204): `PUT …/vehicle` (車両番号。車検証の登録番号 / 予定 / 手入力)、
 //!   測定の有効時間 (社員の基準値。`PUT …/medical` は過ぎた測定を 400 `measurement_expired`、再開・自己再開・アルコールの段の
@@ -198,7 +199,7 @@ pub struct Resume {
     pub identity_face_photo_url: Option<String>,
 }
 
-/// `POST …/close-interrupted` の本文 (alc-migrations 262)。理由は任意 (空は NULL)、氏名は運行管理者の鍵なら必須
+/// `POST …/close-interrupted` の本文 (alc-migrations 262)。理由・氏名とも任意 (空は NULL。画面は 1 クリックで送る)
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct CloseInterrupted {
     #[serde(default)]
@@ -2833,15 +2834,17 @@ async fn resume_handler(
 }
 
 /// 再開・中断で終了を判断した運行管理者の氏名 (業務前 二十 ヨ)。本文の値があればそれ、無ければログインの利用者の
-/// 名前 (kit の復元は name を空で入れるため、空ならメール)。運行管理者の鍵 (利用者なし) で本文も無ければ None
+/// 名前 (kit の復元は name を空で入れるため、空ならメール)。運行管理者の鍵 (利用者なし) で本文も無ければ None。
+/// None を断るかは呼び手が決める (`resume` は必須で 400、`close-interrupted` は NULL のまま通す)
 pub fn manager_name(given: Option<&str>, user: Option<&AuthUser>) -> Option<String> {
     clean(given)
         .or_else(|| user.and_then(|u| clean(Some(&u.name)).or_else(|| clean(Some(&u.email)))))
 }
 
 /// 中断した点呼を「中断で終了」にする (alc-migrations 262。ユーザー決定 2026-12-15。Refs alc-app#676)。記録は「中断」のまま
-/// (status は `interrupted`)、時刻・終えた人・理由だけ書き、運行管理者の確認待ちから外す。認可と氏名は [`resume_handler`] と同じ
-/// (管理者ログインか運行管理者の鍵。キオスクの鍵は 401)。webhook は渡さない
+/// (status は `interrupted`)、時刻・終えた人・理由だけ書き、運行管理者の確認待ちから外す。認可は [`resume_handler`] と同じ
+/// (管理者ログインか運行管理者の鍵。キオスクの鍵は 401)。氏名は [`manager_name`] で、無くても断らない (席の鍵で本文に
+/// 無ければ NULL。「わざわざ入れる必要ない」ユーザー決定 2026-12-15)。webhook は渡さない
 async fn close_interrupted_handler(
     State(state): State<AppState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
@@ -2855,14 +2858,7 @@ async fn close_interrupted_handler(
     }
     // 運行管理者の鍵からは NULL のまま (resume と同じ)
     let by = user.as_ref().map(|Extension(u)| u.user_id);
-    let Some(by_name) = manager_name(body.closed_by_name.as_deref(), user.as_ref().map(|u| &u.0))
-    else {
-        return bad_request(
-            "closed_by_name_required",
-            "中断を終えた運行管理者の氏名は必須です",
-        )
-        .into_response();
-    };
+    let by_name = manager_name(body.closed_by_name.as_deref(), user.as_ref().map(|u| &u.0));
     let reason = clean(body.reason.as_deref());
     run(
         state,

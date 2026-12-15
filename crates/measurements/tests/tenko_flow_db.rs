@@ -3926,35 +3926,28 @@ async fn close_interrupted_by_admin_and_guards() {
     assert_eq!(g["interrupt_closed_at"], Value::Null);
 }
 
-/// 中断で終了の認可と氏名 (`resume` と同じ): キオスクの鍵 (ログインも席の鍵も無い) は 401、運行管理者の鍵は氏名が必須
-/// (無い・空白だけは 400 `closed_by_name_required`)。鍵で終えると利用者は NULL、空の理由は NULL
+/// 中断で終了の認可と氏名: キオスクの鍵 (ログインも席の鍵も無い) は 401。氏名は必須にしない (resume と違う。
+/// 「わざわざ入れる必要ない」ユーザー決定 2026-12-15): 運行管理者の鍵で氏名が無い・空白だけなら氏名は NULL のまま通り、
+/// 本文に氏名があればそれ。鍵で終えると利用者は NULL、空の理由は NULL
 #[tokio::test]
 async fn close_interrupted_auth_and_name() {
     let app = app().await;
     let t = tenant().await;
     let emp = employee(t, "終了 二郎").await;
     let key = [("X-Device-Role", "device-tenko-manager")];
-    let id = sess(t, emp, "pre_operation", "自動点呼", "interrupted", &[]).await;
-    let uri = format!("/api/tenko/sessions/{id}/close-interrupted");
+    let uri = |id: Uuid| format!("/api/tenko/sessions/{id}/close-interrupted");
 
-    // ⑤ キオスクの鍵は 401
+    // ⑤ キオスクの鍵は 401 (終わらない)
+    let id = sess(t, emp, "pre_operation", "自動点呼", "interrupted", &[]).await;
     let r = send(
         &app,
         "POST",
-        &uri,
+        &uri(id),
         t,
         Some(json!({ "closed_by_name": "席 管理者" })),
     )
     .await;
     assert_eq!(r.status, 401);
-    // ⑥ 運行管理者の鍵で氏名なしは 400
-    for b in [json!({}), json!({ "closed_by_name": "  " })] {
-        let r = send_h(&app, "POST", &uri, t, &key, Some(b)).await;
-        assert_eq!(
-            (r.status, r.json()["error"].clone()),
-            (400, json!("closed_by_name_required"))
-        );
-    }
     let row = admin()
         .await
         .query_one(
@@ -3964,32 +3957,34 @@ async fn close_interrupted_auth_and_name() {
         .await
         .unwrap();
     assert!(row.get::<_, bool>(0));
-    // 氏名があれば通る (利用者は NULL・空の理由は NULL)
-    let j = send_h(
-        &app,
-        "POST",
-        &uri,
-        t,
-        &key,
-        Some(json!({ "reason": " ", "closed_by_name": " 席 管理者 " })),
-    )
-    .await
-    .json();
-    assert_eq!(
+
+    // ⑥ 運行管理者の鍵: 氏名なし・空白だけ → 200・氏名は NULL / 氏名あり → その氏名 (どれも利用者は NULL)
+    for (body, name) in [
+        (json!({}), Value::Null),
         (
-            j["status"].clone(),
-            j["interrupt_closed_by_user_id"].clone(),
-            j["interrupt_closed_by_name"].clone(),
-            j["interrupt_close_reason"].clone(),
+            json!({ "reason": " ", "closed_by_name": "  " }),
+            Value::Null,
         ),
         (
-            json!("interrupted"),
-            Value::Null,
+            json!({ "reason": " ", "closed_by_name": " 席 管理者 " }),
             json!("席 管理者"),
-            Value::Null
-        )
-    );
-    assert!(j["interrupt_closed_at"].is_string());
+        ),
+    ] {
+        let id = sess(t, emp, "pre_operation", "自動点呼", "interrupted", &[]).await;
+        let r = send_h(&app, "POST", &uri(id), t, &key, Some(body)).await;
+        assert_eq!(r.status, 200);
+        let j = r.json();
+        assert_eq!(
+            (
+                j["status"].clone(),
+                j["interrupt_closed_by_user_id"].clone(),
+                j["interrupt_closed_by_name"].clone(),
+                j["interrupt_close_reason"].clone(),
+            ),
+            (json!("interrupted"), Value::Null, name, Value::Null)
+        );
+        assert!(j["interrupt_closed_at"].is_string());
+    }
     // webhook は渡さない
     assert!(events(&app).is_empty());
 }
