@@ -139,6 +139,8 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
   `interrupt_closed_at`・`_by_user_id`・`_by_name`・`interrupt_close_reason` を書く。本文 `{reason?, closed_by_name?}`。認可と氏名は `resume` と同じ `manager_name`、
   鍵で氏名なしは 400 `closed_by_name_required`。再開済み・子あり・終了済み・中断でないは 400 `session_not_closable`。webhook なし)。終了後は `resume`・`self-resume` を受けない。
   企業設定 `cancel` の許容幅外の中断は、中断と同時に `interrupt_closed_at` だけ入る (人・理由は NULL。ユーザー決定 2026-12-15)。
+  一覧の要素と `GET /api/tenko/sessions/{id}` は `interrupted_stage` (中断した段 = `child_start` の status。`interrupted` でなければ null) を足す
+  (`ListedSession`・`SessionWithStandBp`。`TenkoSession` には足さない = record_data は変わらない。携行品のマスタは要求ごとに 1 回だけ数える)。
 - アルコールの段は測定の保存 (`PUT /measurements/{id}` の `tenko_session_id`) で**測定の行の値から**進める。アルコールの結果を本文で受ける
   段の口 (`PUT …/alcohol`) は消した (足し直さない)。
 - 遠隔点呼 (最後の段) と IT点呼 (測定の保存・確定の口) は、完了する結果でも `judgment_pending` (alc-migrations 195) で作り、記録は判定で書く。
@@ -166,6 +168,6 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
   `PUT …/medical` と同じ引き) と体温の基準値 `temperature_baseline` (`{"baseline","tolerance"}` か null) を足す。それ以外の status・種類・他の口では欄を出さない (`TenkoSession` には足さない。応答型 `SessionWithStandBp` で包む。Refs ippoan/alc-app#987)。
 - 点呼の webhook は送らない: `PendingFire` を応答の extension に入れ、`src/lib.rs` が `wait_until` で alc-tenko-worker の
   `/internal/webhooks/fire` へ渡す (Service Binding `ALC_TENKO`。本番 `alc-tenko`・staging `alc-tenko-staging`)。dev の要求は渡さない。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 66・api_db 16・files_db 21・normal_tenko_db 30・alert_db 33・deferred_tenko_db 14・bp_db 14・report_db 17・bp_settings_db 22・upload_db 2・tenko_flow_db 47) はテストを足したら上げる。
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 67・api_db 16・files_db 21・normal_tenko_db 30・alert_db 33・deferred_tenko_db 14・bp_db 14・report_db 17・bp_settings_db 22・upload_db 2・tenko_flow_db 48) はテストを足したら上げる。
 - public repo: ホスト名・account ID・tenant UUID・Hyperdrive の設定の ID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-trouble-worker と同じ rev)。
