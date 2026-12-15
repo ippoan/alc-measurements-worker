@@ -7,6 +7,9 @@
 //! - `POST /tenko/sessions/start` (201) — 開始 (予定ありなら予定を消費して自動点呼。予定なしは遠隔点呼)
 //! - 段: `PUT …/medical`・`…/self-declaration` (安全判定を続けて行う)・`…/daily-inspection`・`…/carrying-items`・
 //!   `…/instruction-confirm`・`…/report`・`…/escalate-remote`、`POST …/cancel`・`…/interrupt`・`…/resume`・`…/self-resume`
+//! - `POST …/close-interrupted` — 中断した点呼を「中断」のまま確定して運行管理者の確認待ちから外す (alc-migrations 262。
+//!   status は `interrupted` のまま、時刻・終えた人・理由を書く。再開済み・子の点呼あり・終了済みは 400 `session_not_closable`。
+//!   終了後は `resume`・`self-resume` を受けない。認可と氏名の決め方は `resume` と同じ ([`manager_name`]))
 //! - アルコールの段は [`super::alcohol`]、運行管理者の判定は [`super::judgment`]
 //! - 自己点検表の不足を埋める口と規則 (alc-migrations 204): `PUT …/vehicle` (車両番号。車検証の登録番号 / 予定 / 手入力)、
 //!   測定の有効時間 (社員の基準値。`PUT …/medical` は過ぎた測定を 400 `measurement_expired`、再開・自己再開・アルコールの段の
@@ -28,7 +31,8 @@
 //!   体温・血圧の測り直しから (また許容外なら中断)。遠隔点呼へ移行した後の安全判定は体温・血圧では中断しない。企業設定
 //!   `tenko_settings.vitals_out_of_range_action` (alc-migrations 260。[`VitalsOutOfRangeAction`]。行が無ければ `interrupt`) が
 //!   `auto_remote` のテナントは中断せず、医療の段でそのまま遠隔点呼へ切り替えて `tenko_escalated` を渡す (ユーザー決定 2026-12-14)。
-//!   `interrupt` と `cancel` はサーバーでは同じ中断 (違いはキオスクの画面だけ。ユーザー決定 2026-12-15。Refs alc-app#676)。
+//!   `interrupt` と `cancel` はサーバーでは同じ中断で、`cancel` は中断と同時に「中断で終了」(`interrupt_closed_at`) も入れる
+//!   (運行管理者の確認待ちの枠に出さない。ユーザー決定 2026-12-15。Refs alc-app#676)。
 //!   `GET /tenko/sessions/{id}` は業務前の `medical_pending` のときだけ、結ぶ予定の血圧 `stand_bp` ([`StandBpPreview`] か null) と
 //!   体温の基準値 `temperature_baseline` ([`TemperatureBaseline`] か null) を足して返す
 //! - 有効時間は体温と血圧で別 (alc-migrations 222): 体温は `measurement_validity_minutes` (分、既定 30)、血圧は
@@ -192,6 +196,15 @@ pub struct Resume {
     /// 自己再開の本人確認のとき端末のカメラで撮った顔写真 (撮れなければ無し。本人確認の記録に残す)
     #[serde(default)]
     pub identity_face_photo_url: Option<String>,
+}
+
+/// `POST …/close-interrupted` の本文 (alc-migrations 262)。理由は任意 (空は NULL)、氏名は運行管理者の鍵なら必須
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CloseInterrupted {
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub closed_by_name: Option<String>,
 }
 
 /// キオスクが自己再開の前に行った本人確認: 照合で決まった社員と方法 (`vein` / `face`)
@@ -402,7 +415,7 @@ pub mod sql {
     );
 
     /// [`LIST`] の端末の列の位置 ([`SESSION_COLUMNS`] の直後)
-    pub const LIST_DEVICE_COL: usize = 59;
+    pub const LIST_DEVICE_COL: usize = 63;
 
     /// [`LIST`] の写した血圧の時刻の列の位置 (端末の直後)
     pub const LIST_BP_MEASURED_AT_COL: usize = LIST_DEVICE_COL + 1;
@@ -576,9 +589,12 @@ pub mod sql {
         RETURNING_SESSION
     );
 
+    /// $1 status / $2 判定 / $3 中断の時刻 (中断しないなら NULL) / $4 id / $5 tenant_id /
+    /// $6 中断と同時に「中断で終了」にする (企業設定 `cancel` の許容幅外。alc-migrations 262。人・理由は NULL)
     pub const UPDATE_SAFETY_JUDGMENT: &str = concatcp!(
         "WITH s AS (UPDATE alc_api.tenko_sessions SET status = $1, safety_judgment = $2, \
-             interrupted_at = COALESCE($3, interrupted_at), updated_at = NOW() \
+             interrupted_at = COALESCE($3, interrupted_at), \
+             interrupt_closed_at = CASE WHEN $6 THEN NOW() ELSE interrupt_closed_at END, updated_at = NOW() \
          WHERE id = $4 AND tenant_id = $5",
         RETURNING_SESSION
     );
@@ -609,6 +625,15 @@ pub mod sql {
     pub const RESUME: &str = concatcp!(
         "WITH s AS (UPDATE alc_api.tenko_sessions SET resumed_at = NOW(), resume_reason = $1, \
              resumed_by_user_id = $2, resumed_by_name = $3, resume_identity_method = NULL, updated_at = NOW() \
+         WHERE id = $4 AND tenant_id = $5",
+        RETURNING_SESSION
+    );
+
+    /// 中断した点呼を「中断で終了」にする (alc-migrations 262)。status は変えない (`interrupted` のまま)。
+    /// $1 理由 / $2 終えた管理者の user_id / $3 終えた運行管理者の氏名 / $4 id / $5 tenant_id
+    pub const CLOSE_INTERRUPTED: &str = concatcp!(
+        "WITH s AS (UPDATE alc_api.tenko_sessions SET interrupt_closed_at = NOW(), interrupt_close_reason = $1, \
+             interrupt_closed_by_user_id = $2, interrupt_closed_by_name = $3, updated_at = NOW() \
          WHERE id = $4 AND tenant_id = $5",
         RETURNING_SESSION
     );
@@ -1386,6 +1411,10 @@ pub fn router() -> Router<AppState> {
         .route("/tenko/sessions/{id}/interrupt", post(interrupt_handler))
         .route("/tenko/sessions/{id}/resume", post(resume_handler))
         .route(
+            "/tenko/sessions/{id}/close-interrupted",
+            post(close_interrupted_handler),
+        )
+        .route(
             "/tenko/sessions/{id}/self-resume",
             post(self_resume_handler),
         )
@@ -1843,12 +1872,17 @@ async fn medical_handler(
                 let bl = health_baseline(tx, tenant_id, cur.employee_id).await?;
                 let (bp_off, temp_off) = vitals_off(bl.as_ref(), bp.0, bp.1, body.temperature);
                 // 企業設定が `auto_remote` のテナントは中断せず遠隔点呼へ直行する (#987 の元の動き。両方外れて
-                // いれば血圧の語)。`interrupt` と `cancel` はどちらも中断 (違いは画面だけ。Refs alc-app#676)
+                // いれば血圧の語)。`interrupt` と `cancel` はどちらも中断。`cancel` は中断と同時に「中断で終了」にする
+                // (運行管理者の確認待ちの枠に出さない。ユーザー決定 2026-12-15。Refs alc-app#676)
                 let auto = cur.tenko_method == AUTO;
                 let off = auto && (bp_off || temp_off);
-                let auto_remote = off
-                    && vitals_out_of_range_action(tx, tenant_id).await?
-                        == VitalsOutOfRangeAction::AutoRemote;
+                let action = if off {
+                    Some(vitals_out_of_range_action(tx, tenant_id).await?)
+                } else {
+                    None
+                };
+                let auto_remote = action == Some(VitalsOutOfRangeAction::AutoRemote);
+                let close = action == Some(VitalsOutOfRangeAction::Cancel);
                 let interrupt = off && !auto_remote;
                 let escalate = if auto_remote {
                     Some(if bp_off {
@@ -1914,7 +1948,8 @@ async fn medical_handler(
                 if interrupt {
                     let judgment = safety_judgment(&s, bl.as_ref(), at);
                     let reason = vitals_reason(&judgment.failed_items);
-                    return interrupt_by_judgment(tx, tenant_id, id, judgment, reason, at, &log).await;
+                    return interrupt_by_judgment(tx, tenant_id, id, judgment, reason, close, at, &log)
+                        .await;
                 }
                 let Some(reason) = escalate else {
                     return Ok(Flow::Session(Box::new(s), None));
@@ -1950,7 +1985,8 @@ pub enum VitalsOutOfRangeAction {
     Interrupt,
     /// 中断せず遠隔点呼へ直行する
     AutoRemote,
-    /// 選ばせず中断で終える。サーバーの記録は [`Self::Interrupt`] と同じ (違いは画面だけ)
+    /// 選ばせず中断で終える。中断の記録は [`Self::Interrupt`] と同じで、中断と同時に「中断で終了」
+    /// (`interrupt_closed_at`。alc-migrations 262) も入る (運行管理者の確認待ちの枠に出さない)
     Cancel,
 }
 
@@ -1979,25 +2015,30 @@ async fn vitals_out_of_range_action(
 }
 
 /// 安全判定で中断する (status = interrupted・`interrupted_at`・判定を書き、点呼の記録を作って閉じる)。webhook
-/// `tenko_interrupted` (`data.failed_items`。体温・血圧の許容外で中断したときは `data.reason` に理由の語も) を渡す
+/// `tenko_interrupted` (`data.failed_items`。体温・血圧の許容外で中断したときは `data.reason` に理由の語も) を渡す。
+/// `close` は中断と同時に「中断で終了」にする (企業設定 `cancel` の許容幅外。運行管理者の確認待ちの枠に出さない。
+/// ユーザー決定 2026-12-15。Refs alc-app#676)
+#[allow(clippy::too_many_arguments)]
 async fn interrupt_by_judgment(
     tx: &TenantTx<'_>,
     tenant_id: Uuid,
     id: Uuid,
     judgment: SafetyJudgment,
     reason: Option<&str>,
+    close: bool,
     at: DateTime<Utc>,
     log: &crate::LogSink,
 ) -> Result<Flow, Error> {
     let next = "interrupted";
     let interrupted_at = Some(at);
     let judgment_json = serde_json::to_value(&judgment).expect("判定は JSON にできる");
-    let args: [Arg<'_>; 5] = [
+    let args: [Arg<'_>; 6] = [
         (&next, Type::TEXT),
         (&judgment_json, Type::JSONB),
         (&interrupted_at, Type::TIMESTAMPTZ),
         (&id, Type::UUID),
         (&tenant_id, Type::UUID),
+        (&close, Type::BOOL),
     ];
     let s = match close_with_record(tx, one(tx, sql::UPDATE_SAFETY_JUDGMENT, &args), log).await? {
         Ok(s) => s,
@@ -2414,17 +2455,19 @@ async fn self_declaration_handler(
                     let interrupted_at: Option<DateTime<Utc>> = None;
                     let judgment_json =
                         serde_json::to_value(&judgment).expect("判定は JSON にできる");
-                    let args: [Arg<'_>; 5] = [
+                    let close = false;
+                    let args: [Arg<'_>; 6] = [
                         (&next, Type::TEXT),
                         (&judgment_json, Type::JSONB),
                         (&interrupted_at, Type::TIMESTAMPTZ),
                         (&id, Type::UUID),
                         (&tenant_id, Type::UUID),
+                        (&close, Type::BOOL),
                     ];
                     let s = one(tx, sql::UPDATE_SAFETY_JUDGMENT, &args).await?;
                     return Ok(Flow::Session(Box::new(s), None));
                 }
-                interrupt_by_judgment(tx, tenant_id, id, judgment, None, at, &log).await
+                interrupt_by_judgment(tx, tenant_id, id, judgment, None, false, at, &log).await
             })
         },
     )
@@ -2689,13 +2732,9 @@ async fn resume_handler(
     }
     // 運行管理者の鍵からは NULL のまま (承認した管理者の列なので、ログインの無い席で埋めると嘘になる)
     let by = user.as_ref().map(|Extension(u)| u.user_id);
-    // 再開を判断した運行管理者の氏名 (業務前 二十 ヨ)。ログインの利用者は省略時にその名前 (空ならメール)、運行管理者の鍵は必須
-    let by_name = clean(body.resumed_by_name.as_deref()).or_else(|| {
-        // kit の復元は name を空で入れるため (ヘッダーに名前が無い)、空ならメールで代える
-        user.as_ref()
-            .and_then(|Extension(u)| clean(Some(&u.name)).or_else(|| clean(Some(&u.email))))
-    });
-    let Some(by_name) = by_name else {
+    // 再開を判断した運行管理者の氏名 (業務前 二十 ヨ)
+    let Some(by_name) = manager_name(body.resumed_by_name.as_deref(), user.as_ref().map(|u| &u.0))
+    else {
         return bad_request(
             "resumed_by_name_required",
             "再開した運行管理者の氏名は必須です",
@@ -2713,8 +2752,12 @@ async fn resume_handler(
                 let Some(cur) = fetch(tx, tenant_id, id).await? else {
                     return Ok(StatusCode::NOT_FOUND.into());
                 };
-                // 再開できるのは中断したまま、まだ運行管理者が再開していない点呼 (再開済みの点呼をもう一度は 400)
-                if cur.status != "interrupted" || manager_resumed(&cur) {
+                // 再開できるのは中断したまま、まだ運行管理者が再開していない点呼 (再開済みの点呼をもう一度は 400)。
+                // 中断で終了した点呼 (alc-migrations 262) も再開させない
+                if cur.status != "interrupted"
+                    || manager_resumed(&cur)
+                    || cur.interrupt_closed_at.is_some()
+                {
                     return Ok(StatusCode::BAD_REQUEST.into());
                 }
                 // 再開後の段 = 子が始める段。子を始められない点呼 (IT点呼など業務前・業務後でない) は再開の記録だけで
@@ -2748,6 +2791,84 @@ async fn resume_handler(
                         by_name: Some(by_name.as_str()),
                         identity_method: None,
                     },
+                )
+                .await?;
+                Ok(Flow::Session(Box::new(s), None))
+            })
+        },
+    )
+    .await
+}
+
+/// 再開・中断で終了を判断した運行管理者の氏名 (業務前 二十 ヨ)。本文の値があればそれ、無ければログインの利用者の
+/// 名前 (kit の復元は name を空で入れるため、空ならメール)。運行管理者の鍵 (利用者なし) で本文も無ければ None
+pub fn manager_name(given: Option<&str>, user: Option<&AuthUser>) -> Option<String> {
+    clean(given)
+        .or_else(|| user.and_then(|u| clean(Some(&u.name)).or_else(|| clean(Some(&u.email)))))
+}
+
+/// 中断した点呼を「中断で終了」にする (alc-migrations 262。ユーザー決定 2026-12-15。Refs alc-app#676)。記録は「中断」のまま
+/// (status は `interrupted`)、時刻・終えた人・理由だけ書き、運行管理者の確認待ちから外す。認可と氏名は [`resume_handler`] と同じ
+/// (管理者ログインか運行管理者の鍵。キオスクの鍵は 401)。webhook は渡さない
+async fn close_interrupted_handler(
+    State(state): State<AppState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    Extension(dev): Extension<DeviceDevSlot>,
+    user: Option<Extension<AuthUser>>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<CloseInterrupted>,
+) -> Response {
+    if user.is_none() && !dev.is_tenko_manager() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    // 運行管理者の鍵からは NULL のまま (resume と同じ)
+    let by = user.as_ref().map(|Extension(u)| u.user_id);
+    let Some(by_name) = manager_name(body.closed_by_name.as_deref(), user.as_ref().map(|u| &u.0))
+    else {
+        return bad_request(
+            "closed_by_name_required",
+            "中断を終えた運行管理者の氏名は必須です",
+        )
+        .into_response();
+    };
+    let reason = clean(body.reason.as_deref());
+    run(
+        state,
+        tenant_id,
+        dev.get(),
+        "session close-interrupted",
+        true,
+        move |tx| {
+            Box::pin(async move {
+                let Some(cur) = fetch(tx, tenant_id, id).await? else {
+                    return Ok(Flow::Api(not_found("session_not_found")));
+                };
+                // 子の点呼 (再開の続き) が在る点呼は終えない (続きの側で扱う)
+                let child: Option<Uuid> = tx
+                    .query_typed_one(sql::FAMILY, &[(&id, Type::UUID), (&tenant_id, Type::UUID)])
+                    .await?
+                    .get(1);
+                // 終えられるのは中断したまま、終了も再開もしていない点呼だけ
+                if cur.status != "interrupted"
+                    || cur.interrupt_closed_at.is_some()
+                    || manager_resumed(&cur)
+                    || child.is_some()
+                {
+                    return Ok(Flow::Api(bad_request(
+                        "session_not_closable",
+                        "この点呼は中断で終了できません",
+                    )));
+                }
+                let s = one(
+                    tx,
+                    sql::CLOSE_INTERRUPTED,
+                    &[
+                        (&reason, Type::TEXT),
+                        (&by, Type::UUID),
+                        (&by_name, Type::TEXT),
+                        (&id, Type::UUID),
+                        (&tenant_id, Type::UUID),
+                    ],
                 )
                 .await?;
                 Ok(Flow::Session(Box::new(s), None))
@@ -2868,8 +2989,10 @@ async fn self_resume_handler(
                         "この点呼は再開できません。新しく点呼をやり直してください",
                     ))
                 };
-                // 続きを作れるのは中断したままの点呼だけ (古い作りで段へ戻した点呼・終わった点呼は受けない)
-                if cur.status != "interrupted" {
+                // 続きを作れるのは中断したままの点呼だけ (古い作りで段へ戻した点呼・終わった点呼は受けない)。
+                // 中断で終了した点呼 (alc-migrations 262) も受けない (終了は再開されていない点呼だけなので
+                // manager_resumed でも弾かれるが、念のため先に見る)
+                if cur.status != "interrupted" || cur.interrupt_closed_at.is_some() {
                     return Ok(not_resumable());
                 }
                 // 照合で決まった人が点呼の乗務員でなければ再開させない
@@ -3305,6 +3428,33 @@ mod tests {
         // 子の点呼 (親の再開の欄と本人確認の方法を写した) がまた中断した
         s.resume_identity_method = Some("vein".into());
         assert!(!manager_resumed(&s));
+    }
+
+    #[test]
+    fn manager_name_from_body_then_login() {
+        let user = |name: &str| AuthUser {
+            user_id: Uuid::nil(),
+            email: "admin@example.invalid".into(),
+            name: name.into(),
+            tenant_id: Uuid::nil(),
+            tenant_slug: None,
+            role: "admin".into(),
+        };
+        // 本文の値 (前後の空白を落とす) が先、無ければログインの名前、名前が空ならメール
+        assert_eq!(
+            manager_name(Some(" 運行 太郎 "), Some(&user("管理 花子"))).as_deref(),
+            Some("運行 太郎")
+        );
+        assert_eq!(
+            manager_name(Some("  "), Some(&user("管理 花子"))).as_deref(),
+            Some("管理 花子")
+        );
+        assert_eq!(
+            manager_name(None, Some(&user(""))).as_deref(),
+            Some("admin@example.invalid")
+        );
+        // 運行管理者の鍵 (ログインなし) で本文も無ければ無し
+        assert_eq!(manager_name(None, None), None);
     }
 
     #[test]

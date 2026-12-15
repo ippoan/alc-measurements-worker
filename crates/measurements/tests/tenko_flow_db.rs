@@ -3683,6 +3683,246 @@ async fn manager_key_cancel_interrupt_resume_scope() {
     assert_eq!(resume_events(auto).await, vec![want]);
 }
 
+/// 中断で終了 (`POST …/close-interrupted`。alc-migrations 262): 管理者ログインで終えると status は `interrupted` のまま 4 欄が
+/// 埋まる。2 回目・再開済み・子の点呼あり・中断でない点呼は 400 `session_not_closable`、終えた後は `resume`・`self-resume` を受けない
+#[tokio::test]
+async fn close_interrupted_by_admin_and_guards() {
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "終了 一郎").await;
+    let u = |id: Uuid, step: &str| format!("/api/tenko/sessions/{id}/{step}");
+    let not_closable = |g: Got| {
+        assert_eq!(
+            (g.status, g.json()["error"].clone()),
+            (400, json!("session_not_closable"))
+        );
+    };
+
+    // ① 管理者ログイン: 氏名は省略時にログインの表示 (名前が無ければメール)、理由は前後の空白を落とす
+    let id = sess(t, emp, "pre_operation", "自動点呼", "interrupted", &[]).await;
+    let got = send_h(
+        &app,
+        "POST",
+        &u(id, "close-interrupted"),
+        t,
+        &admin_headers(),
+        Some(json!({ "reason": " 本日は乗務しない " })),
+    )
+    .await;
+    assert_eq!(got.status, 200);
+    let j = got.json();
+    assert_eq!(
+        (
+            j["status"].clone(),
+            j["interrupt_closed_by_user_id"].clone(),
+            j["interrupt_closed_by_name"].clone(),
+            j["interrupt_close_reason"].clone(),
+        ),
+        (
+            json!("interrupted"),
+            json!(ADMIN_USER),
+            json!("admin@example.invalid"),
+            json!("本日は乗務しない"),
+        )
+    );
+    assert!(j["interrupt_closed_at"].is_string());
+    assert_eq!(session_status(id).await, "interrupted");
+
+    // ② 2 回目は 400
+    not_closable(
+        send_h(
+            &app,
+            "POST",
+            &u(id, "close-interrupted"),
+            t,
+            &admin_headers(),
+            Some(json!({})),
+        )
+        .await,
+    );
+    // ④ 終えた後は運行管理者の再開も、キオスクの自己再開も受けない
+    let r = send_h(
+        &app,
+        "POST",
+        &u(id, "resume"),
+        t,
+        &admin_headers(),
+        Some(json!({ "reason": "確認" })),
+    )
+    .await;
+    assert_eq!(r.status, 400);
+    let r = send(
+        &app,
+        "POST",
+        &u(id, "self-resume"),
+        t,
+        Some(json!({ "reason": "キオスクから", "identity": { "employee_id": emp, "method": "vein" } })),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.json()["error"].clone()),
+        (400, json!("session_not_resumable"))
+    );
+    let row = admin()
+        .await
+        .query_one(
+            "SELECT resumed_at IS NULL, (SELECT COUNT(*) FROM alc_api.tenko_sessions c WHERE c.parent_session_id = $1) \
+             FROM alc_api.tenko_sessions WHERE id = $1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    assert_eq!((row.get::<_, bool>(0), row.get::<_, i64>(1)), (true, 0));
+
+    // ③ 運行管理者が再開済みの点呼は 400
+    let resumed = sess(
+        t,
+        emp,
+        "pre_operation",
+        "自動点呼",
+        "interrupted",
+        &[("resumed_at", "NOW()"), ("resumed_by_name", "'運行 太郎'")],
+    )
+    .await;
+    not_closable(
+        send_h(
+            &app,
+            "POST",
+            &u(resumed, "close-interrupted"),
+            t,
+            &admin_headers(),
+            Some(json!({})),
+        )
+        .await,
+    );
+    // 子の点呼 (再開の続き) が在る点呼は 400
+    let parent = sess(t, emp, "pre_operation", "自動点呼", "interrupted", &[]).await;
+    let link = format!("'{parent}'");
+    sess(
+        t,
+        emp,
+        "pre_operation",
+        "自動点呼",
+        "medical_pending",
+        &[("parent_session_id", link.as_str())],
+    )
+    .await;
+    not_closable(
+        send_h(
+            &app,
+            "POST",
+            &u(parent, "close-interrupted"),
+            t,
+            &admin_headers(),
+            Some(json!({})),
+        )
+        .await,
+    );
+    // 中断でない点呼は 400、無い点呼は 404
+    let open = sess(t, emp, "pre_operation", "自動点呼", "medical_pending", &[]).await;
+    not_closable(
+        send_h(
+            &app,
+            "POST",
+            &u(open, "close-interrupted"),
+            t,
+            &admin_headers(),
+            Some(json!({})),
+        )
+        .await,
+    );
+    let missing = send_h(
+        &app,
+        "POST",
+        &u(Uuid::new_v4(), "close-interrupted"),
+        t,
+        &admin_headers(),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(missing.status, 404);
+    // 応答の 4 欄は他の口の TenkoSession にも出る (終えていない点呼は null)
+    let g = send_h(
+        &app,
+        "GET",
+        &format!("/api/tenko/sessions/{parent}"),
+        t,
+        &admin_headers(),
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(g["interrupt_closed_at"], Value::Null);
+}
+
+/// 中断で終了の認可と氏名 (`resume` と同じ): キオスクの鍵 (ログインも席の鍵も無い) は 401、運行管理者の鍵は氏名が必須
+/// (無い・空白だけは 400 `closed_by_name_required`)。鍵で終えると利用者は NULL、空の理由は NULL
+#[tokio::test]
+async fn close_interrupted_auth_and_name() {
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "終了 二郎").await;
+    let key = [("X-Device-Role", "device-tenko-manager")];
+    let id = sess(t, emp, "pre_operation", "自動点呼", "interrupted", &[]).await;
+    let uri = format!("/api/tenko/sessions/{id}/close-interrupted");
+
+    // ⑤ キオスクの鍵は 401
+    let r = send(
+        &app,
+        "POST",
+        &uri,
+        t,
+        Some(json!({ "closed_by_name": "席 管理者" })),
+    )
+    .await;
+    assert_eq!(r.status, 401);
+    // ⑥ 運行管理者の鍵で氏名なしは 400
+    for b in [json!({}), json!({ "closed_by_name": "  " })] {
+        let r = send_h(&app, "POST", &uri, t, &key, Some(b)).await;
+        assert_eq!(
+            (r.status, r.json()["error"].clone()),
+            (400, json!("closed_by_name_required"))
+        );
+    }
+    let row = admin()
+        .await
+        .query_one(
+            "SELECT interrupt_closed_at IS NULL FROM alc_api.tenko_sessions WHERE id = $1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    assert!(row.get::<_, bool>(0));
+    // 氏名があれば通る (利用者は NULL・空の理由は NULL)
+    let j = send_h(
+        &app,
+        "POST",
+        &uri,
+        t,
+        &key,
+        Some(json!({ "reason": " ", "closed_by_name": " 席 管理者 " })),
+    )
+    .await
+    .json();
+    assert_eq!(
+        (
+            j["status"].clone(),
+            j["interrupt_closed_by_user_id"].clone(),
+            j["interrupt_closed_by_name"].clone(),
+            j["interrupt_close_reason"].clone(),
+        ),
+        (
+            json!("interrupted"),
+            Value::Null,
+            json!("席 管理者"),
+            Value::Null
+        )
+    );
+    assert!(j["interrupt_closed_at"].is_string());
+    // webhook は渡さない
+    assert!(events(&app).is_empty());
+}
+
 /// 業務前 八: 体温・血圧の測定の有効時間 (社員の基準値。体温は無ければ 30 分、血圧は無ければ当日中)。過ぎた値は受けず、
 /// 再開・自己再開・アルコールの段の直前へ進める段は、アルコール未測定で体温か血圧 (それぞれの時刻で) が過ぎていれば
 /// 体温・血圧の測り直しへ戻す
@@ -6166,7 +6406,7 @@ async fn set_vitals_action(t: Uuid, action: &str) {
 }
 
 /// 企業設定が `cancel` のテナントも、サーバーでは `interrupt` と同じ中断 (自動点呼のまま `interrupted`・記録なしで
-/// `tenko_interrupted` に理由の語)。違いはキオスクの画面だけで、別の中止の流れは作らない
+/// `tenko_interrupted` に理由の語)。別の中止の流れは作らない (違いは中断で終了の印 [`vitals_cancel_option_closes_at_interrupt`] と画面)
 #[tokio::test]
 async fn vitals_cancel_option_interrupts_like_interrupt() {
     let app = app().await;
@@ -6207,6 +6447,59 @@ async fn vitals_cancel_option_interrupts_like_interrupt() {
             json!("体温が平時の値の許容幅を超えている")
         )
     );
+}
+
+/// 企業設定が `cancel` (③ 中止) のテナントの許容幅外は、中断と同時に「中断で終了」(alc-migrations 262) も入る
+/// (運行管理者の確認待ちの枠に出さない。人・理由は NULL)。既定の `interrupt` は入らない (運行管理者の確認待ち)
+#[tokio::test]
+async fn vitals_cancel_option_closes_at_interrupt() {
+    let app = app().await;
+    for (action, closed) in [("cancel", true), ("interrupt", false)] {
+        let t = tenant().await;
+        let emp = employee(t, "中止 二郎").await;
+        baseline(t, emp).await;
+        set_vitals_action(t, action).await;
+        let id = sess(t, emp, "pre_operation", "自動点呼", "medical_pending", &[]).await;
+        let m: Value = send(
+            &app,
+            "PUT",
+            &format!("/api/tenko/sessions/{id}/medical"),
+            t,
+            Some(json!({ "temperature": 37.1, "systolic": 120, "diastolic": 80 })),
+        )
+        .await
+        .json();
+        assert_eq!(m["status"], "interrupted", "{action}");
+        assert_eq!(m["interrupt_closed_at"].is_string(), closed, "{action}");
+        assert_eq!(
+            (
+                m["interrupt_closed_by_user_id"].clone(),
+                m["interrupt_closed_by_name"].clone(),
+                m["interrupt_close_reason"].clone()
+            ),
+            (Value::Null, Value::Null, Value::Null),
+            "{action}"
+        );
+        // 点呼の記録 (中断で閉じた記録) にも同じ値が入る
+        let recs = records(id).await;
+        assert_eq!(recs.len(), 1, "{action}");
+        assert_eq!(
+            recs[0].2["interrupt_closed_at"].is_string(),
+            closed,
+            "{action}"
+        );
+        // 終えた中断はもう終えられない (既定の中断は運行管理者が終えられる)
+        let c = send_h(
+            &app,
+            "POST",
+            &format!("/api/tenko/sessions/{id}/close-interrupted"),
+            t,
+            &admin_headers(),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(c.status, if closed { 400 } else { 200 }, "{action}");
+    }
 }
 
 /// 許容外で中断した点呼は運転者の自己再開 (`self-resume`) では続けられず (運行管理者の再開が先: `manager_resume_required`)、
