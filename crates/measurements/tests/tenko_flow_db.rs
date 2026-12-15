@@ -3683,6 +3683,77 @@ async fn manager_key_cancel_interrupt_resume_scope() {
     assert_eq!(resume_events(auto).await, vec![want]);
 }
 
+/// 中断した点呼の中断した段 `interrupted_stage` (運行管理者の確認待ちの枠に出す。Refs alc-app#676): 一覧と 1 件の両方で、
+/// `interrupted` の点呼だけ続きを始める段 (`child_start` の status)。中断でない点呼は null。DB に列は無い (応答で作る)
+#[tokio::test]
+async fn interrupted_stage_in_list_and_get() {
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "段 一郎").await;
+    // 業務前: 体温・血圧は済み、自己申告の前で中断
+    let pre = sess(
+        t,
+        emp,
+        "pre_operation",
+        "自動点呼",
+        "interrupted",
+        &[("temperature", "36.5"), ("medical_measured_at", "NOW()")],
+    )
+    .await;
+    // 業務後: アルコールの前で中断
+    let post = sess(t, emp, "post_operation", "自動点呼", "interrupted", &[]).await;
+    // 中断でない点呼
+    let open = sess(t, emp, "pre_operation", "自動点呼", "medical_pending", &[]).await;
+    let want = [
+        (pre, json!("self_declaration_pending")),
+        (post, json!("identity_verified")),
+        (open, Value::Null),
+    ];
+
+    let list = send_h(
+        &app,
+        "GET",
+        &format!("/api/tenko/sessions?employee_id={emp}"),
+        t,
+        &admin_headers(),
+        None,
+    )
+    .await
+    .json();
+    let rows = list["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for (id, stage) in &want {
+        let row = rows
+            .iter()
+            .find(|r| r["id"] == json!(id))
+            .expect("一覧に在る");
+        assert_eq!(&row["interrupted_stage"], stage, "list {id}");
+        let one = send_h(
+            &app,
+            "GET",
+            &format!("/api/tenko/sessions/{id}"),
+            t,
+            &admin_headers(),
+            None,
+        )
+        .await
+        .json();
+        assert_eq!(&one["interrupted_stage"], stage, "get {id}");
+    }
+    // 点呼の記録の元 (TenkoSession) には入らない: 各段の応答の型には欄が無い
+    let c = send_h(
+        &app,
+        "POST",
+        &format!("/api/tenko/sessions/{pre}/close-interrupted"),
+        t,
+        &admin_headers(),
+        Some(json!({})),
+    )
+    .await
+    .json();
+    assert!(c.get("interrupted_stage").is_none());
+}
+
 /// 中断で終了 (`POST …/close-interrupted`。alc-migrations 262): 管理者ログインで終えると status は `interrupted` のまま 4 欄が
 /// 埋まる。2 回目・再開済み・子の点呼あり・中断でない点呼は 400 `session_not_closable`、終えた後は `resume`・`self-resume` を受けない
 #[tokio::test]

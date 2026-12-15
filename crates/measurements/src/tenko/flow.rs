@@ -341,6 +341,8 @@ pub struct ListedSession {
     pub parent_session_id: Option<Uuid>,
     /// この点呼の続きの点呼 (子。無ければ null)
     pub child_session_id: Option<Uuid>,
+    /// 中断した点呼の中断した段 (= 続きを始める段。[`interrupted_stage`])。`interrupted` でない・決まらなければ null
+    pub interrupted_stage: Option<String>,
 }
 
 impl TxOutput for ListedSession {}
@@ -850,6 +852,8 @@ pub struct SessionWithStandBp {
     pub parent_session_id: Option<Uuid>,
     /// この点呼の続きの点呼 (子。無ければ null)
     pub child_session_id: Option<Uuid>,
+    /// 中断した点呼の中断した段 (= 続きを始める段。[`interrupted_stage`])。`interrupted` でない・決まらなければ null
+    pub interrupted_stage: Option<String>,
 }
 
 /// 体温の基準値と許容幅 (`GET /tenko/sessions/{id}` の `temperature_baseline`)
@@ -1170,11 +1174,25 @@ pub fn child_start(p: &TenkoSession, has_carrying_items: bool) -> Option<ChildSt
 
 /// [`child_start`] を DB から: 業務前は携行品のマスタの有無を数える
 async fn child_start_of(tx: &TenantTx<'_>, p: &TenkoSession) -> Result<Option<ChildStart>, Error> {
+    Ok(child_start(p, has_carrying_items(tx, p.tenant_id).await?))
+}
+
+/// テナントに携行品のマスタがあるか ([`sql::COUNT_CARRYING_ITEMS`])
+async fn has_carrying_items(tx: &TenantTx<'_>, tenant_id: Uuid) -> Result<bool, Error> {
     let items: i64 = tx
-        .query_typed_one(sql::COUNT_CARRYING_ITEMS, &[(&p.tenant_id, Type::UUID)])
+        .query_typed_one(sql::COUNT_CARRYING_ITEMS, &[(&tenant_id, Type::UUID)])
         .await?
         .get(0);
-    Ok(child_start(p, items > 0))
+    Ok(items > 0)
+}
+
+/// 中断した点呼の中断した段 (運行管理者の確認待ちの枠に出す。Refs alc-app#676)。段の決め方は [`child_start`] そのもの
+/// (続きを始める段 = 中断した段)。`interrupted` でない・最後の段まで済んでいる・業務前後でない点呼は `None`
+pub fn interrupted_stage(s: &TenkoSession, has_carrying_items: bool) -> Option<String> {
+    (s.status == "interrupted")
+        .then(|| child_start(s, has_carrying_items))
+        .flatten()
+        .map(|c| c.status.to_owned())
 }
 
 /// 本番の (dev でない) 運行管理者の鍵の要求か (管理者ログインは除く)。**判定 (judgment.rs) だけの範囲**: この鍵が判定できる点呼は
@@ -1521,7 +1539,7 @@ pub async fn list(
             list_args.push((&limit, Type::INT8));
             list_args.push((&offset, Type::INT8));
             let rows = tx.query_typed(sql::LIST, &list_args).await?;
-            let sessions = rows
+            let mut sessions: Vec<ListedSession> = rows
                 .iter()
                 .map(|r| ListedSession {
                     session: TenkoSession::from_row(r),
@@ -1529,8 +1547,16 @@ pub async fn list(
                     bp_measured_at: r.get(sql::LIST_BP_MEASURED_AT_COL),
                     parent_session_id: r.get(sql::LIST_PARENT_COL),
                     child_session_id: r.get(sql::LIST_PARENT_COL + 1),
+                    interrupted_stage: None,
                 })
                 .collect();
+            // 中断した段: 携行品のマスタの有無は中断した点呼が頁に在るときだけ、要求ごとに 1 回数える
+            if sessions.iter().any(|l| l.session.status == "interrupted") {
+                let items = has_carrying_items(tx, tenant_id).await?;
+                for l in &mut sessions {
+                    l.interrupted_stage = interrupted_stage(&l.session, items);
+                }
+            }
             Ok((total, sessions))
         })
     })
@@ -1587,6 +1613,11 @@ async fn get_handler(
                 let family = tx
                     .query_typed_one(sql::FAMILY, &[(&id, Type::UUID), (&tenant_id, Type::UUID)])
                     .await?;
+                let interrupted_stage = if session.status == "interrupted" {
+                    interrupted_stage(&session, has_carrying_items(tx, tenant_id).await?)
+                } else {
+                    None
+                };
                 Ok(Flow::Got(Box::new(SessionWithStandBp {
                     session,
                     stand_bp,
@@ -1594,6 +1625,7 @@ async fn get_handler(
                     bp_measured_at,
                     parent_session_id: family.get(0),
                     child_session_id: family.get(1),
+                    interrupted_stage,
                 })))
             })
         },
@@ -3455,6 +3487,25 @@ mod tests {
         );
         // 運行管理者の鍵 (ログインなし) で本文も無ければ無し
         assert_eq!(manager_name(None, None), None);
+    }
+
+    #[test]
+    fn interrupted_stage_only_for_interrupted() {
+        let mut s = super::super::record::tests::sample_session();
+        s.tenko_type = "pre_operation".into();
+        s.medical_measured_at = None;
+        // 中断でない点呼は段を出さない
+        s.status = "medical_pending".into();
+        assert_eq!(interrupted_stage(&s, false), None);
+        // 中断した点呼は続きを始める段 (= child_start の status)
+        s.status = "interrupted".into();
+        assert_eq!(
+            interrupted_stage(&s, false).as_deref(),
+            Some("medical_pending")
+        );
+        // 業務前後でない点呼は決まらない
+        s.tenko_type = "normal".into();
+        assert_eq!(interrupted_stage(&s, true), None);
     }
 
     #[test]
