@@ -92,6 +92,15 @@ pub struct TenkoSession {
     pub resume_identity_method: Option<String>,
     /// 測定で体温・血圧の段をスキップした (通常点呼の「スキップ」。alc-migrations 229)。NULL はスキップしていない
     pub medical_skipped: Option<bool>,
+    /// 中断した点呼を「中断で終了」した時刻 (alc-migrations 262)。NULL = 終了していない (status は `interrupted` のまま)。
+    /// 企業設定 `vitals_out_of_range_action` が `cancel` の中断は中断と同時に入る
+    pub interrupt_closed_at: Option<DateTime<Utc>>,
+    /// 中断で終了した管理者の user_id (管理者ログインのとき。運行管理者の鍵・自動の終了は NULL)
+    pub interrupt_closed_by_user_id: Option<Uuid>,
+    /// 中断で終了した運行管理者の氏名 (自動の終了は NULL)
+    pub interrupt_closed_by_name: Option<String>,
+    /// 中断で終了した理由 (任意。空は NULL)
+    pub interrupt_close_reason: Option<String>,
 }
 
 impl TxOutput for TenkoSession {}
@@ -114,7 +123,8 @@ pub const SESSION_COLUMNS: &str = "s.id, s.tenant_id, s.employee_id, s.schedule_
      s.remote_escalation_reason, s.manager_judgment, s.manager_judgment_reason, s.manager_judgment_by, \
      s.manager_judgment_method, s.identity_method, s.created_at, s.updated_at, s.vehicle_number, \
      s.vehicle_number_source, s.resumed_by_name, s.alternative_measure, s.resume_identity_method, \
-     m.medical_skipped";
+     m.medical_skipped, s.interrupt_closed_at, s.interrupt_closed_by_user_id, s.interrupt_closed_by_name, \
+     s.interrupt_close_reason";
 
 /// セッション `s` が指す測定 `m` (無ければ値の欄は全部 NULL)
 pub const MEASUREMENT_JOIN: &str =
@@ -191,6 +201,10 @@ impl TenkoSession {
             alternative_measure: r.get(56),
             resume_identity_method: r.get(57),
             medical_skipped: r.get(58),
+            interrupt_closed_at: r.get(59),
+            interrupt_closed_by_user_id: r.get(60),
+            interrupt_closed_by_name: r.get(61),
+            interrupt_close_reason: r.get(62),
         }
     }
 }
@@ -565,10 +579,10 @@ pub(crate) mod tests {
 
     #[test]
     fn session_columns_match_the_struct() {
-        // 位置で読むので、列の数と欄の数が合っていること (from_row の最後の位置 58 + 1)
-        assert_eq!(SESSION_COLUMNS.split(',').count(), 59);
+        // 位置で読むので、列の数と欄の数が合っていること (from_row の最後の位置 62 + 1)
+        assert_eq!(SESSION_COLUMNS.split(',').count(), 63);
         let json = serde_json::to_value(sample_session()).unwrap();
-        assert_eq!(json.as_object().unwrap().len(), 59);
+        assert_eq!(json.as_object().unwrap().len(), 63);
     }
 
     pub(crate) fn sample_session() -> TenkoSession {
@@ -635,6 +649,10 @@ pub(crate) mod tests {
             alternative_measure: None,
             resume_identity_method: None,
             medical_skipped: None,
+            interrupt_closed_at: None,
+            interrupt_closed_by_user_id: None,
+            interrupt_closed_by_name: None,
+            interrupt_close_reason: None,
         }
     }
 

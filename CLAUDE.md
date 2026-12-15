@@ -135,6 +135,10 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
   `self-resume` (キオスク) は本文の `identity` (`employee_id` と `method` = `vein` / `face`。無ければ 400 `identity_required`、乗務員と違えば 403 `identity_mismatch`。業務前 十三) で、運行管理者が再開した親 (`manager_resumed`。でなければ 400 `manager_resume_required`) 1 件に子を 1 件作り、応答は子 (`ChildSession`)。子は中断した段 (`child_start`。体温・血圧なら測り直し) から始め、前の段は親から写す。親の点呼・測定は変えない。
   再開のたびに `tenko_resume_events` (alc-migrations 255。追記だけ。親に付ける) へ同じ transaction で 1 行 (`sql::INSERT_RESUME_EVENT`。
   kind = `manager`/`self`、`resume_to` は子が始める段 (有効時間切れで `medical_pending` へ戻した後)。書けなければ再開ごと失敗。認定要件 12)。
+  `POST …/close-interrupted` (alc-migrations 262) は中断を「中断」のまま確定して運行管理者の確認待ちから外す (status は `interrupted` のまま、
+  `interrupt_closed_at`・`_by_user_id`・`_by_name`・`interrupt_close_reason` を書く。本文 `{reason?, closed_by_name?}`。認可と氏名は `resume` と同じ `manager_name`、
+  鍵で氏名なしは 400 `closed_by_name_required`。再開済み・子あり・終了済み・中断でないは 400 `session_not_closable`。webhook なし)。終了後は `resume`・`self-resume` を受けない。
+  企業設定 `cancel` の許容幅外の中断は、中断と同時に `interrupt_closed_at` だけ入る (人・理由は NULL。ユーザー決定 2026-12-15)。
 - アルコールの段は測定の保存 (`PUT /measurements/{id}` の `tenko_session_id`) で**測定の行の値から**進める。アルコールの結果を本文で受ける
   段の口 (`PUT …/alcohol`) は消した (足し直さない)。
 - 遠隔点呼 (最後の段) と IT点呼 (測定の保存・確定の口) は、完了する結果でも `judgment_pending` (alc-migrations 195) で作り、記録は判定で書く。
@@ -147,7 +151,7 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
   企業設定 `tenko_settings.vitals_out_of_range_action` (alc-migrations 260。行なし = `interrupt`。258 の旧列は 261 で消えた) で分かれる。理由の語は `BP_OVER_TOLERANCE_REASON`・
   `TEMPERATURE_OVER_TOLERANCE_REASON` (両方なら血圧の語。`vitals_reason`。キオスクが完全一致で見る。変えない)。判定は `tenko::flow::vitals_off`
   = 安全判定と同じ `vital_diff`、端ちょうどは超えていない。**どちらも dev 端末でも同じ** (デモで基準値を変えて見せる)。
-  - `interrupt` (既定) と `cancel`: 医療の段で**中断** (`cancel` もサーバーでは同じ記録。違いはキオスクが 2 択と再開を出さないことだけ) (`interrupt_by_judgment`。安全判定の `failed_items` に体温・血圧の項目、webhook `tenko_interrupted` に `data.reason`)。
+  - `interrupt` (既定) と `cancel`: 医療の段で**中断** (`cancel` もサーバーでは同じ記録で、中断と同時に「中断で終了」(`interrupt_closed_at`) も入る。キオスクは 2 択と再開を出さない) (`interrupt_by_judgment`。安全判定の `failed_items` に体温・血圧の項目、webhook `tenko_interrupted` に `data.reason`)。
     キオスクは「遠隔点呼へ移行」か「中断」を選ぶ。移行は既存の `PUT …/escalate-remote` が受け (`interrupted_for_vitals`。本文の理由は使わず
     中断の理由の語)、同じ transaction で `self_declaration_pending` へ戻して `ESCALATE`・`tenko_escalated`・`tenko_resume_events` に kind `self` の 1 行
     (`escalate_from_vitals_interrupt`)。中断を選べば運行管理者の `resume` の後、自動点呼のままの子の点呼で体温・血圧の測り直しから (また許容外なら中断)。
@@ -162,6 +166,6 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
   `PUT …/medical` と同じ引き) と体温の基準値 `temperature_baseline` (`{"baseline","tolerance"}` か null) を足す。それ以外の status・種類・他の口では欄を出さない (`TenkoSession` には足さない。応答型 `SessionWithStandBp` で包む。Refs ippoan/alc-app#987)。
 - 点呼の webhook は送らない: `PendingFire` を応答の extension に入れ、`src/lib.rs` が `wait_until` で alc-tenko-worker の
   `/internal/webhooks/fire` へ渡す (Service Binding `ALC_TENKO`。本番 `alc-tenko`・staging `alc-tenko-staging`)。dev の要求は渡さない。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 63・api_db 15・files_db 21・normal_tenko_db 30・alert_db 33・deferred_tenko_db 14・bp_db 14・report_db 17・bp_settings_db 22・upload_db 2・tenko_flow_db 44) はテストを足したら上げる。
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 66・api_db 16・files_db 21・normal_tenko_db 30・alert_db 33・deferred_tenko_db 14・bp_db 14・report_db 17・bp_settings_db 22・upload_db 2・tenko_flow_db 47) はテストを足したら上げる。
 - public repo: ホスト名・account ID・tenant UUID・Hyperdrive の設定の ID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-trouble-worker と同じ rev)。
