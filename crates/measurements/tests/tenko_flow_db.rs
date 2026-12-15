@@ -5142,8 +5142,8 @@ async fn stand_bp_ties_to_tenko() {
     let uri = |id: Uuid, step: &str| format!("/api/tenko/sessions/{id}/{step}");
 
     // 当日中 (要求の今 10/23 07:00 JST と同じ日付) の最新の測定台の血圧を写す。古い方 (20:00Z) は使わない。
-    // 150/90 は基準 120/80 ±10 を超えるので中断し (企業オプション「自動で遠隔点呼へ」は off)、運行管理者の再開で
-    // 自動点呼のまま自己申告の段から続く (再開した点呼は安全判定で血圧を理由に中断しない)
+    // 150/90 は基準 120/80 ±10 を超えるので中断し (企業オプション「自動で遠隔点呼へ」は off)、運行管理者の再開の後は
+    // 自動点呼のままの子の点呼で測り直す
     let emp = employee(t, "測定台 一郎").await;
     baseline(t, emp).await;
     stand(emp, "2026-10-22T20:00:00Z").await;
@@ -5189,7 +5189,7 @@ async fn stand_bp_ties_to_tenko() {
         bp_at.map(|t| t.to_rfc3339()),
         Some("2026-10-22T21:45:00+00:00".to_owned())
     );
-    // 運行管理者の再開で自動点呼のまま自己申告の段から続く (遠隔点呼へは切り替えない)
+    // 運行管理者の再開: 親は中断のまま (遠隔点呼へは切り替えない)。続きは子の点呼で、体温・血圧の測り直しから
     let r = send_h(
         &app,
         "POST",
@@ -5202,13 +5202,53 @@ async fn stand_bp_ties_to_tenko() {
     .json();
     assert_eq!(
         (r["status"].clone(), r["tenko_method"].clone()),
-        (json!("self_declaration_pending"), json!("自動点呼"))
+        (json!("interrupted"), json!("自動点呼"))
     );
-    // 差に血圧が入る (基準 120/80 ±10)。許容外の中断を運行管理者が再開したので、安全判定は血圧で中断せず pass (差は残る)
+    let c = send(
+        &app,
+        "POST",
+        &uri(id, "self-resume"),
+        t,
+        Some(json!({ "reason": "再開", "identity": { "employee_id": emp, "method": "vein" } })),
+    )
+    .await
+    .json();
+    assert_eq!(
+        (c["status"].clone(), c["tenko_method"].clone()),
+        (json!("medical_pending"), json!("自動点呼"))
+    );
+    let child: Uuid = c["id"].as_str().unwrap().parse().unwrap();
+    // 測定台で測り直した血圧 (平時の範囲) を子の点呼に写す。差に血圧が入り (基準 120/80 ±10)、安全判定は pass
+    admin()
+        .await
+        .execute(
+            "INSERT INTO alc_api.measurements (tenant_id, employee_id, status, systolic, diastolic, pulse, medical_measured_at) \
+             VALUES ($1, $2, 'completed', 128, 88, 70, '2026-10-22T21:58:00Z')",
+            &[&t, &emp],
+        )
+        .await
+        .unwrap();
+    let m = send(&app, "PUT", &uri(child, "medical"), t, medical.clone())
+        .await
+        .json();
+    assert_eq!(
+        (
+            m["status"].clone(),
+            m["systolic"].clone(),
+            m["diastolic"].clone(),
+            m["pulse"].clone()
+        ),
+        (
+            json!("self_declaration_pending"),
+            json!(128),
+            json!(88),
+            json!(70)
+        )
+    );
     let decl = send(
         &app,
         "PUT",
-        &uri(id, "self-declaration"),
+        &uri(child, "self-declaration"),
         t,
         Some(json!({ "illness": false, "fatigue": false, "sleep_deprivation": false })),
     )
@@ -5222,7 +5262,7 @@ async fn stand_bp_ties_to_tenko() {
             j["medical_diffs"]["systolic_diff"].clone(),
             j["medical_diffs"]["diastolic_diff"].clone(),
         ),
-        (json!("pass"), json!([]), json!(30), json!(10))
+        (json!("pass"), json!([]), json!(8), json!(8))
     );
 
     // 血圧の有効時間を分にした社員は分で見る (30 分前より古い 21:00Z は使わない → 遠隔点呼)
