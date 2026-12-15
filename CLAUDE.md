@@ -120,9 +120,9 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
   この口だけが使う)。開始は予定の `vehicle_number` を写す。測定の有効時間は体温と血圧で別 (alc-migrations 222。`tenko::flow::validity`):
   体温は `employee_health_baselines.measurement_validity_minutes` (無ければ 30 分)、血圧は `bp_validity_minutes` (NULL・行なし = **当日中** =
   日本時間の同じ日付。`BpValidity`)。時刻も別: 体温は測定の `medical_measured_at`、点呼に写した血圧は `bp_measured_at` (古い行は NULL で
-  `medical_measured_at` に落とす。早い方にまとめない)。`PUT …/medical` は過ぎた体温を 400 `measurement_expired`、再開・自己再開・携行品(無ければ日常点検)の後の
+  `medical_measured_at` に落とす。早い方にまとめない)。`PUT …/medical` は過ぎた体温を 400 `measurement_expired`、子の点呼の作成 (`self-resume`)・携行品(無ければ日常点検)の後の
   アルコールの段の直前は、アルコール未測定で体温か血圧 (それぞれの時刻で) が過ぎていれば `medical_pending` へ戻す。
-  測定台の「2 回まで」(`bp_limit::COUNT_TAIL`) も血圧の規則で数える (既定は当日中 = 1 日 2 回まで)。`self-resume` は管理者が再開済みでも受け、再開の時刻・理由・管理者を上書きしない。`resume` は
+  測定台の「2 回まで」(`bp_limit::COUNT_TAIL`) も血圧の規則で数える (既定は当日中 = 1 日 2 回まで)。`resume` は
   `resumed_by_name` 必須 (運行管理者の鍵。ログインは省略時に名前、空ならメール — kit の復元は name を空で入れる)。`cancel`・`ng` 判定は `alternative_measure`。
 - 点呼の記録は内側の区切り (`SAVEPOINT`。名前は定数) で作る。**段を閉じる口 (指示の確認・運行報告・取り消し・安全判定の中断・
   日常点検 NG) は記録が書けなければ閉じない** (`record::close_with_record`: 更新ごと区切りまで戻し、機器故障
@@ -131,10 +131,10 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
 - 業務前の指示の確認 (完了・判定待ち) は車両番号が無ければ 400 `vehicle_required` (遠隔点呼も同じ。業務前 二十 ハ・遠隔点呼の記録事項 (3))。
 - 業務前の `PUT …/medical` は体温が無ければ 400 `temperature_required` で断る (段も測定も変えない。有効時間の確認より前。体温は毎回測る。
   要件 18。Refs ippoan/alc-app#724)。録画 (`video_url`) は完了の口で見ない (端末に残り、後から届けばよい)。
-- `self-resume` は本文の `identity` (`employee_id` と `method` = `vein` / `face`) が要り、無ければ 400 `identity_required`、点呼の乗務員と
-  違えば 403 `identity_mismatch` (業務前 十三)。方法は `resume_identity_method` (alc-migrations 209) に残す。
-  再開 (`resume`・`self-resume`) のたびに `tenko_resume_events` (alc-migrations 255。追記だけ) へ同じ transaction で 1 行 (`sql::INSERT_RESUME_EVENT`。
-  kind = `manager`/`self`、`resume_to` は有効時間切れで `medical_pending` へ戻した後の応答の status。書けなければ再開ごと失敗。認定要件 12)。
+- 中断の再開は**親に結んだ子の点呼** (alc-migrations 259 `parent_session_id`。`flow.rs` の module doc)。`resume` (運行管理者) は再開の欄 (時刻・理由・氏名) を書くだけで親は `interrupted` のまま (再開済みは 400)。
+  `self-resume` (キオスク) は本文の `identity` (`employee_id` と `method` = `vein` / `face`。無ければ 400 `identity_required`、乗務員と違えば 403 `identity_mismatch`。業務前 十三) で、運行管理者が再開した親 (`manager_resumed`。でなければ 400 `manager_resume_required`) 1 件に子を 1 件作り、応答は子 (`ChildSession`)。子は中断した段 (`child_start`。体温・血圧なら測り直し) から始め、前の段は親から写す。親の点呼・測定は変えない。
+  再開のたびに `tenko_resume_events` (alc-migrations 255。追記だけ。親に付ける) へ同じ transaction で 1 行 (`sql::INSERT_RESUME_EVENT`。
+  kind = `manager`/`self`、`resume_to` は子が始める段 (有効時間切れで `medical_pending` へ戻した後)。書けなければ再開ごと失敗。認定要件 12)。
 - アルコールの段は測定の保存 (`PUT /measurements/{id}` の `tenko_session_id`) で**測定の行の値から**進める。アルコールの結果を本文で受ける
   段の口 (`PUT …/alcohol`) は消した (足し直さない)。
 - 遠隔点呼 (最後の段) と IT点呼 (測定の保存・確定の口) は、完了する結果でも `judgment_pending` (alc-migrations 195) で作り、記録は判定で書く。
@@ -144,18 +144,18 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
   (`sql::LATEST_BP`。測定台の測定) が血圧の有効時間内なら点呼の測定に写し (血圧の時刻は `bp_measured_at`)、差と安全判定に使う。
   無い・過ぎた自動点呼は `ESCALATE` で遠隔点呼として続ける (`STAND_BP_MISSING_REASON`)。dev 端末と自動点呼でない点呼は切り替えない。
   結んだ血圧 (本文の値を含む) か本文の体温が基準値 (`employee_health_baselines`。行が無ければ見ない) の許容幅を超えた自動点呼は、
-  企業設定 `tenko_settings.vitals_out_of_range_action` (alc-migrations 260。行なし = `interrupt`。旧列 `vitals_auto_remote` は読まない) で分かれる。理由の語は `BP_OVER_TOLERANCE_REASON`・
+  企業設定 `tenko_settings.vitals_out_of_range_action` (alc-migrations 260。行なし = `interrupt`。258 の旧列は 261 で消えた) で分かれる。理由の語は `BP_OVER_TOLERANCE_REASON`・
   `TEMPERATURE_OVER_TOLERANCE_REASON` (両方なら血圧の語。`vitals_reason`。キオスクが完全一致で見る。変えない)。判定は `tenko::flow::vitals_off`
   = 安全判定と同じ `vital_diff`、端ちょうどは超えていない。**どちらも dev 端末でも同じ** (デモで基準値を変えて見せる)。
   - `interrupt` (既定) と `cancel`: 医療の段で**中断** (`cancel` もサーバーでは同じ記録。違いはキオスクが 2 択と再開を出さないことだけ) (`interrupt_by_judgment`。安全判定の `failed_items` に体温・血圧の項目、webhook `tenko_interrupted` に `data.reason`)。
     キオスクは「遠隔点呼へ移行」か「中断」を選ぶ。移行は既存の `PUT …/escalate-remote` が受け (`interrupted_for_vitals`。本文の理由は使わず
     中断の理由の語)、同じ transaction で `self_declaration_pending` へ戻して `ESCALATE`・`tenko_escalated`・`tenko_resume_events` に kind `self` の 1 行
-    (`escalate_from_vitals_interrupt`)。中断を選べば運行管理者の `resume` で**自動点呼のまま** `self_declaration_pending` から続ける。
+    (`escalate_from_vitals_interrupt`)。中断を選べば運行管理者の `resume` の後、自動点呼のままの子の点呼で体温・血圧の測り直しから (また許容外なら中断)。
   - `auto_remote`: 中断せず `ESCALATE` で遠隔点呼へ直行する。
   許容外の切り替えは webhook `tenko_escalated` (`data`: session_id・employee_id・employee_name・tenko_type・
   reason・測った systolic/diastolic/temperature (無ければ省く)・baseline_systolic/diastolic/temperature。受け手は alc-tenko-worker) を渡す
-  (測定台の血圧が無い切り替えは渡さない)。許容外の語で切り替えた点呼と、許容外の中断から運行管理者の再開で戻った点呼 (`resumed_after_vitals`) は、
-  自己申告の段の安全判定で体温・血圧の項目を除く (`SafetyJudgment::excuse_vitals`。同じ値で二度中断しない。差は残す。申告の NG は今どおり中断)。
+  (測定台の血圧が無い切り替えは渡さない)。許容外の語で遠隔点呼へ切り替えた点呼 (`escalated_for_vitals`) は、
+  自己申告の段の安全判定で体温・血圧の項目を除く (`SafetyJudgment::excuse_vitals`。差は残す。申告の NG は今どおり中断。再開の子の点呼は除かない)。
   点呼の一覧の要素と `GET /api/tenko/sessions/{id}` は `bp_measured_at` (写した測定台の血圧の時刻。無ければ null) を常に足す
   (`ListedSession`・`SessionWithStandBp`。`TenkoSession` には足さない = record_data・hash は変わらない)。`GET /api/tenko/sessions/{id}` は業務前の `medical_pending`
   のときだけ、結ぶ予定の血圧 `stand_bp` (`{"systolic","diastolic","pulse"(null 可),"measured_at","over"}` か null。`tenko::flow::stand_bp_preview`。
