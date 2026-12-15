@@ -790,7 +790,11 @@ async fn safety_judgment_interrupt_resume_and_cancel() {
         "pre_operation",
         "自動点呼",
         "self_declaration_pending",
-        &[("systolic", "150"), ("temperature", "36.4")],
+        &[
+            ("systolic", "150"),
+            ("temperature", "36.4"),
+            ("medical_measured_at", "NOW()"),
+        ],
     )
     .await;
     let uri = |step: &str| format!("/api/tenko/sessions/{id}/{step}");
@@ -852,18 +856,24 @@ async fn safety_judgment_interrupt_resume_and_cancel() {
     )
     .await
     .json();
+    // 親は中断のまま再開の欄だけ書く (続きはキオスクが作る子の点呼。Refs alc-app#676)
     assert_eq!(
-        (r["status"].clone(), r["resumed_by_user_id"].clone()),
-        (json!("daily_inspection_pending"), json!(ADMIN_USER))
+        (
+            r["status"].clone(),
+            r["resumed_by_user_id"].clone(),
+            r["resume_reason"].clone()
+        ),
+        (json!("interrupted"), json!(ADMIN_USER), json!("確認済み"))
     );
-    // 再開のたびに 1 行 (氏名は省略時にログインのメール)
+    // 再開のたびに 1 行 (氏名は省略時にログインのメール)。再開後の段は子が始める段 (自己申告の NG = 自己申告から)
     let one_event = vec![manager_event(
         "確認済み",
         Some(ADMIN_USER),
         "admin@example.invalid",
-        "daily_inspection_pending",
+        "self_declaration_pending",
     )];
     assert_eq!(resume_events(id).await, one_event);
+    // 再開済みの点呼をもう一度は 400
     assert_eq!(
         send_h(
             &app,
@@ -893,14 +903,41 @@ async fn safety_judgment_interrupt_resume_and_cancel() {
         .status,
         404
     );
-    // 日常点検は済み・自己申告が無い中断は自己申告へ戻す
+    // 中断していない点呼は再開しない
+    let running = sess(
+        t,
+        emp,
+        "pre_operation",
+        "自動点呼",
+        "daily_inspection_pending",
+        &[],
+    )
+    .await;
+    assert_eq!(
+        send_h(
+            &app,
+            "POST",
+            &format!("/api/tenko/sessions/{running}/resume"),
+            t,
+            &admin_headers(),
+            Some(json!({ "reason": "x" }))
+        )
+        .await
+        .status,
+        400
+    );
+    // 日常点検の段で中断 (自己申告・判定は済み) → 子は日常点検から
     let s2 = sess(
         t,
         emp,
         "pre_operation",
         "自動点呼",
         "interrupted",
-        &[("daily_inspection", "'{}'")],
+        &[
+            ("medical_measured_at", "NOW()"),
+            ("self_declaration", "'{}'"),
+            ("safety_judgment", "'{\"status\": \"pass\"}'"),
+        ],
     )
     .await;
     let r2 = send_h(
@@ -913,47 +950,23 @@ async fn safety_judgment_interrupt_resume_and_cancel() {
     )
     .await
     .json();
-    assert_eq!(r2["status"], "self_declaration_pending");
-    let s3 = sess(
-        t,
-        emp,
-        "pre_operation",
-        "自動点呼",
-        "interrupted",
-        &[("daily_inspection", "'{}'"), ("self_declaration", "'{}'")],
-    )
-    .await;
-    let r3 = send_h(
-        &app,
-        "POST",
-        &format!("/api/tenko/sessions/{s3}/resume"),
-        t,
-        &admin_headers(),
-        Some(json!({ "reason": "x" })),
-    )
-    .await
-    .json();
-    assert_eq!(r3["status"], "daily_inspection_pending");
+    assert_eq!(r2["status"], "interrupted");
+    assert_eq!(resume_events(s2).await[0].5, "daily_inspection_pending");
 
-    // 手動の中断 (webhook を積む)。終端は弾く
-    let i = send(
-        &app,
-        "POST",
-        &uri("interrupt"),
-        t,
-        Some(json!({ "reason": "体調" })),
-    )
-    .await
-    .json();
+    // 手動の中断 (記録を書いて閉じる。webhook を積む)。終端は弾く
+    let iuri = format!("/api/tenko/sessions/{running}/interrupt");
+    let i = send(&app, "POST", &iuri, t, Some(json!({ "reason": "体調" })))
+        .await
+        .json();
     assert_eq!(
         (i["status"].clone(), i["cancel_reason"].clone()),
         (json!("interrupted"), json!("体調"))
     );
+    let rec = records(running).await;
+    assert_eq!((rec.len(), rec[0].0.as_str()), (1, "interrupted"));
     assert_eq!(events(&app)[0].1["data"]["reason"], "体調");
     assert_eq!(
-        send(&app, "POST", &uri("interrupt"), t, Some(json!({})))
-            .await
-            .status,
+        send(&app, "POST", &iuri, t, Some(json!({}))).await.status,
         400
     );
     assert_eq!(
@@ -1401,8 +1414,10 @@ async fn self_resume_rules() {
     let app = app().await;
     let t = tenant().await;
     let emp = employee(t, "点呼 八郎").await;
-    let id = sess(t, emp, "pre_operation", "自動点呼", "medical_pending", &[]).await;
+    // 運転者が自分で止めた中断 (運行管理者が再開していない)
+    let id = sess(t, emp, "pre_operation", "自動点呼", "interrupted", &[]).await;
     let uri = format!("/api/tenko/sessions/{id}/self-resume");
+    let ok_body = || json!({ "reason": "x", "identity": { "employee_id": emp, "method": "vein" } });
     assert_eq!(
         send(
             &app,
@@ -1440,34 +1455,18 @@ async fn self_resume_rules() {
         (403, json!("identity_mismatch"))
     );
     // 運転者が自分で止めた点呼 (運行管理者が再開していない) は途中から続けさせない (2025/10/6 FAQ)
-    let got = send(
-        &app,
-        "POST",
-        &uri,
-        t,
-        Some(json!({ "reason": "x", "identity": { "employee_id": emp, "method": "vein" } })),
-    )
-    .await;
+    let got = send(&app, "POST", &uri, t, Some(ok_body())).await;
     assert_eq!(
         (got.status, got.json()["error"].clone()),
         (400, json!("manager_resume_required"))
     );
-    assert!(admin()
-        .await
-        .query_one(
-            "SELECT resumed_at IS NULL FROM alc_api.tenko_sessions WHERE id = $1",
-            &[&id]
-        )
-        .await
-        .unwrap()
-        .get::<_, bool>(0));
-    // 運行管理者が再開した点呼は、本人確認して 1 回だけ続けられる (再開の時刻・理由は管理者の値のまま)
+    // 中断していない点呼 (古い作りで運行管理者が段へ戻した点呼を含む) は受けない
     let managed = [
         ("resumed_at", "NOW()"),
         ("resume_reason", "'確認'"),
         ("resumed_by_name", "'運行 太郎'"),
     ];
-    let id = sess(
+    let legacy = sess(
         t,
         emp,
         "pre_operation",
@@ -1476,79 +1475,27 @@ async fn self_resume_rules() {
         &managed,
     )
     .await;
-    let uri = format!("/api/tenko/sessions/{id}/self-resume");
-    let r = send_h(
-        &app,
-        "POST",
-        &uri,
-        t,
-        &[("X-Device-Id", "kiosk-2")],
-        Some(
-            json!({ "reason": " 電池切れ ", "identity": { "employee_id": emp, "method": "vein" }, "identity_face_photo_url": " https://r2.invalid/face-resume.jpg " }),
-        ),
-    )
-    .await
-    .json();
-    // 再開の本人確認も記録する (方法・端末・顔写真)
-    assert_eq!(
-        identity_events(id).await,
-        vec![(
-            "resume".to_owned(),
-            Some("vein".to_owned()),
-            Some("kiosk-2".to_owned()),
-            Some("https://r2.invalid/face-resume.jpg".to_owned())
-        )]
-    );
-    assert_eq!(
-        (
-            r["resume_reason"].clone(),
-            r["resumed_by_user_id"].clone(),
-            r["status"].clone()
-        ),
-        (json!("確認"), Value::Null, json!("medical_pending"))
-    );
-    assert_eq!(r["resume_identity_method"], "vein");
-    // 2 回目は受けない (続けたあとに止めた点呼も、最初からやり直す)
-    let again = send(
-        &app,
-        "POST",
-        &uri,
-        t,
-        Some(json!({ "reason": "x", "identity": { "employee_id": emp, "method": "vein" } })),
-    )
-    .await;
-    assert_eq!(
-        (again.status, again.json()["error"].clone()),
-        (400, json!("manager_resume_required"))
-    );
-    let s2 = sess(
-        t,
-        emp,
-        "pre_operation",
-        "自動点呼",
-        "medical_pending",
-        &managed,
-    )
-    .await;
-    let by = send_h(
-        &app,
-        "POST",
-        &format!("/api/tenko/sessions/{s2}/self-resume"),
-        t,
-        &admin_headers(),
-        Some(json!({ "reason": "x", "identity": { "employee_id": emp, "method": "vein" } })),
-    )
-    .await
-    .json();
-    assert_eq!(by["resumed_by_user_id"], ADMIN_USER);
-    let done = sess(t, emp, "pre_operation", "自動点呼", "interrupted", &[]).await;
     assert_eq!(
         send(
             &app,
             "POST",
-            &format!("/api/tenko/sessions/{done}/self-resume"),
+            &format!("/api/tenko/sessions/{legacy}/self-resume"),
             t,
-            Some(json!({ "reason": "x", "identity": { "employee_id": emp, "method": "vein" } }))
+            Some(ok_body())
+        )
+        .await
+        .json()["error"],
+        "session_not_resumable"
+    );
+    // 子の点呼を始められない点呼 (業務前・業務後でない) も受けない
+    let normal = sess(t, emp, "normal", "通常点呼", "interrupted", &managed).await;
+    assert_eq!(
+        send(
+            &app,
+            "POST",
+            &format!("/api/tenko/sessions/{normal}/self-resume"),
+            t,
+            Some(ok_body())
         )
         .await
         .json()["error"],
@@ -1559,13 +1506,545 @@ async fn self_resume_rules() {
         "POST",
         &format!("/api/tenko/sessions/{}/self-resume", Uuid::new_v4()),
         t,
-        Some(json!({ "reason": "x", "identity": { "employee_id": emp, "method": "vein" } })),
+        Some(ok_body()),
     )
     .await;
     assert_eq!(
         (gone.status, gone.json()),
         (404, json!({ "error": "session_not_found" }))
     );
+    // 何も作っていない
+    let children: i64 = admin()
+        .await
+        .query_one(
+            "SELECT count(*) FROM alc_api.tenko_sessions WHERE tenant_id = $1 AND parent_session_id IS NOT NULL",
+            &[&t],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(children, 0);
+}
+
+/// 測定の値と時刻 (temperature, systolic, medical_measured_at が `at` と同じか, bp_measured_at が `bp_at` と同じか (空 = NULL), result)
+async fn measurement_values(
+    mid: &Value,
+    at: &str,
+    bp_at: &str,
+) -> (Option<f64>, Option<i32>, bool, bool, Option<String>) {
+    let mid: Uuid = mid.as_str().unwrap().parse().unwrap();
+    let r = admin()
+        .await
+        .query_one(
+            "SELECT temperature, systolic, medical_measured_at IS NOT DISTINCT FROM NULLIF($2::text, '')::timestamptz, \
+                 bp_measured_at IS NOT DISTINCT FROM NULLIF($3::text, '')::timestamptz, result \
+             FROM alc_api.measurements WHERE id = $1",
+            &[&mid, &at, &bp_at],
+        )
+        .await
+        .unwrap();
+    (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4))
+}
+
+/// 中断した点呼 (親) に結ぶ子の点呼 (alc-migrations 259。Refs alc-app#676): 子は中断した段から始め、前の段の結果を写し、
+/// 本人確認は取り直す。親の点呼・測定は変えない。親 1 件に子 1 件。一覧・1 件取得に親と子の id
+#[tokio::test]
+async fn self_resume_creates_child_from_interrupted_stage() {
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "点呼 子郎").await;
+    let resumed = [
+        ("resumed_at", "'2026-10-22T21:55:00Z'"),
+        ("resume_reason", "'確認'"),
+        ("resumed_by_name", "'運行 太郎'"),
+        (
+            "resumed_by_user_id",
+            "'0b9f5a52-6a1e-4c1b-9d2a-3f4e5d6c7b8a'",
+        ),
+    ];
+    let with = |extra: &[(&'static str, &'static str)]| -> Vec<(&'static str, &'static str)> {
+        resumed.iter().chain(extra.iter()).copied().collect()
+    };
+    let cont = |id: Uuid| format!("/api/tenko/sessions/{id}/self-resume");
+    let body = || json!({ "reason": "再開", "identity": { "employee_id": emp, "method": "vein" }, "identity_face_photo_url": " https://r2.invalid/face-child.jpg " });
+
+    // 1. 体温・血圧の許容外で中断 → 子は体温・血圧の測り直しから (値は写さない・新しい測定)
+    let sched = schedule(t, emp, "pre_operation", Some("安全運転")).await;
+    let sched_lit: &'static str = Box::leak(format!("'{sched}'").into_boxed_str());
+    let vitals = sess(
+        t,
+        emp,
+        "pre_operation",
+        "自動点呼",
+        "interrupted",
+        &with(&[
+            ("temperature", "37.9"),
+            ("systolic", "170"),
+            ("medical_measured_at", "'2026-10-22T21:50:00Z'"),
+            (
+                "safety_judgment",
+                "'{\"status\": \"fail\", \"failed_items\": [\"systolic\"]}'",
+            ),
+            ("schedule_id", sched_lit),
+            ("vehicle_number", "'札幌 100 あ 12-34'"),
+            ("vehicle_number_source", "'schedule'"),
+            ("responsible_manager_name", "'運行 管理者'"),
+            ("interrupted_at", "'2026-10-22T21:51:00Z'"),
+        ]),
+    )
+    .await;
+    let before = send(
+        &app,
+        "GET",
+        &format!("/api/tenko/sessions/{vitals}"),
+        t,
+        None,
+    )
+    .await
+    .json();
+    let c = send_h(
+        &app,
+        "POST",
+        &cont(vitals),
+        t,
+        &[("X-Device-Id", "kiosk-3")],
+        Some(body()),
+    )
+    .await;
+    assert_eq!(c.status, 200);
+    let c = c.json();
+    let child: Uuid = c["id"].as_str().unwrap().parse().unwrap();
+    assert_ne!(child, vitals);
+    assert_eq!(
+        (
+            c["status"].clone(),
+            c["parent_session_id"].clone(),
+            c["tenko_method"].clone(),
+            c["schedule_id"].clone(),
+            c["vehicle_number"].clone(),
+            c["vehicle_number_source"].clone(),
+            c["responsible_manager_name"].clone(),
+        ),
+        (
+            json!("medical_pending"),
+            json!(vitals),
+            json!("自動点呼"),
+            json!(sched),
+            json!("札幌 100 あ 12-34"),
+            json!("schedule"),
+            json!("運行 管理者"),
+        )
+    );
+    // 測り直すので値は写さない。判定・自己申告も無い (また許容外なら中断してよい)
+    assert_eq!(
+        (
+            c["temperature"].clone(),
+            c["systolic"].clone(),
+            c["safety_judgment"].clone(),
+            c["interrupted_at"].clone()
+        ),
+        (Value::Null, Value::Null, Value::Null, Value::Null)
+    );
+    assert_ne!(c["measurement_id"], before["measurement_id"]);
+    // 再開の欄は親の写し (子の点呼の記録に再開を判断した運行管理者が載る)。本人確認は今回のもの
+    assert_eq!(
+        (
+            c["resumed_by_name"].clone(),
+            c["resume_reason"].clone(),
+            c["resumed_by_user_id"].clone(),
+            c["resume_identity_method"].clone(),
+            c["identity_face_photo_url"].clone(),
+        ),
+        (
+            json!("運行 太郎"),
+            json!("確認"),
+            json!(ADMIN_USER),
+            json!("vein"),
+            json!("https://r2.invalid/face-child.jpg"),
+        )
+    );
+    assert!(c["identity_verified_at"].is_string());
+    // 本人確認の記録は子に、再開の記録は親に (再開後の段は子の status)
+    assert_eq!(
+        identity_events(child).await,
+        vec![(
+            "resume".to_owned(),
+            Some("vein".to_owned()),
+            Some("kiosk-3".to_owned()),
+            Some("https://r2.invalid/face-child.jpg".to_owned())
+        )]
+    );
+    assert!(identity_events(vitals).await.is_empty());
+    assert_eq!(
+        resume_events(vitals).await,
+        vec![(
+            "self".to_owned(),
+            Some("再開".to_owned()),
+            None,
+            None,
+            Some("vein".to_owned()),
+            "medical_pending".to_owned(),
+            false,
+        )]
+    );
+    assert!(resume_events(child).await.is_empty());
+    // 親は何も変わらない (status・測定の値)。1 件取得は子の id を出す
+    let after = send(
+        &app,
+        "GET",
+        &format!("/api/tenko/sessions/{vitals}"),
+        t,
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(after["child_session_id"], json!(child));
+    assert_eq!(after["parent_session_id"], Value::Null);
+    let mut a = after.clone();
+    a["child_session_id"] = Value::Null;
+    assert_eq!(a, before);
+    let parent_values = (Some(37.9), Some(170), true, true, None);
+    assert_eq!(
+        measurement_values(&before["measurement_id"], "2026-10-22T21:50:00Z", "").await,
+        parent_values
+    );
+    // 子の 1 件取得は親の id、一覧は両方
+    let got = send(
+        &app,
+        "GET",
+        &format!("/api/tenko/sessions/{child}"),
+        t,
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(
+        (
+            got["parent_session_id"].clone(),
+            got["child_session_id"].clone()
+        ),
+        (json!(vitals), Value::Null)
+    );
+    let list = send(
+        &app,
+        "GET",
+        &format!("/api/tenko/sessions?employee_id={emp}"),
+        t,
+        None,
+    )
+    .await
+    .json();
+    let find = |id: Uuid| {
+        list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == json!(id))
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        (
+            find(vitals)["child_session_id"].clone(),
+            find(child)["parent_session_id"].clone()
+        ),
+        (json!(child), json!(vitals))
+    );
+    // 親 1 件に子 1 件 (2 回目は受けない)
+    let again = send(&app, "POST", &cont(vitals), t, Some(body())).await;
+    assert_eq!(
+        (again.status, again.json()["error"].clone()),
+        (400, json!("session_not_resumable"))
+    );
+
+    // 2. 自己申告の NG で中断 → 自己申告から (体温・血圧は時刻ごと新しい測定へ写す。判定は写さない)
+    let decl = sess(
+        t,
+        emp,
+        "pre_operation",
+        "自動点呼",
+        "interrupted",
+        &with(&[
+            ("temperature", "36.5"),
+            ("systolic", "121"),
+            ("medical_measured_at", "'2026-10-22T21:50:00Z'"),
+            ("bp_measured_at", "'2026-10-22T21:40:00Z'"),
+            ("self_declaration", "'{\"illness\": true}'"),
+            (
+                "safety_judgment",
+                "'{\"status\": \"fail\", \"failed_items\": [\"illness\"]}'",
+            ),
+        ]),
+    )
+    .await;
+    let parent_decl = send(&app, "GET", &format!("/api/tenko/sessions/{decl}"), t, None)
+        .await
+        .json();
+    let c = send(&app, "POST", &cont(decl), t, Some(body()))
+        .await
+        .json();
+    assert_eq!(
+        (
+            c["status"].clone(),
+            c["temperature"].clone(),
+            c["systolic"].clone(),
+            c["medical_measured_at"].clone(),
+            c["self_declaration"].clone(),
+            c["safety_judgment"].clone(),
+        ),
+        (
+            json!("self_declaration_pending"),
+            json!(36.5),
+            json!(121),
+            json!("2026-10-22T21:50:00Z"),
+            Value::Null,
+            Value::Null,
+        )
+    );
+    assert_ne!(c["measurement_id"], parent_decl["measurement_id"]);
+    assert_eq!(
+        measurement_values(
+            &c["measurement_id"],
+            "2026-10-22T21:50:00Z",
+            "2026-10-22T21:40:00Z"
+        )
+        .await,
+        (Some(36.5), Some(121), true, true, None)
+    );
+
+    // 3. アルコールの段で中断 (携行品は済み) → アルコールから。自己申告・判定・日常点検・携行品 (確認の行も) を写す
+    let item: Uuid = admin()
+        .await
+        .query_one(
+            "INSERT INTO alc_api.carrying_items (tenant_id, item_name) VALUES ($1, '免許証') RETURNING id",
+            &[&t],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let carried = [
+        ("temperature", "36.5"),
+        ("medical_measured_at", "'2026-10-22T21:50:00Z'"),
+        ("self_declaration", "'{\"illness\": false}'"),
+        (
+            "safety_judgment",
+            "'{\"status\": \"pass\", \"failed_items\": []}'",
+        ),
+        ("daily_inspection", "'{\"brakes\": \"ok\"}'"),
+        ("carrying_items_checked", "'[true]'"),
+    ];
+    let alc = sess(
+        t,
+        emp,
+        "pre_operation",
+        "自動点呼",
+        "interrupted",
+        &with(&carried),
+    )
+    .await;
+    admin()
+        .await
+        .execute(
+            "INSERT INTO alc_api.tenko_carrying_item_checks (session_id, item_id, item_name, checked, checked_at) \
+             VALUES ($1, $2, '免許証', true, '2026-10-22T21:52:00Z')",
+            &[&alc, &item],
+        )
+        .await
+        .unwrap();
+    let c = send(&app, "POST", &cont(alc), t, Some(body())).await.json();
+    assert_eq!(
+        (
+            c["status"].clone(),
+            c["self_declaration"].clone(),
+            c["safety_judgment"]["status"].clone(),
+            c["daily_inspection"].clone(),
+            c["carrying_items_checked"].clone(),
+            c["temperature"].clone(),
+        ),
+        (
+            json!("identity_verified"),
+            json!({ "illness": false }),
+            json!("pass"),
+            json!({ "brakes": "ok" }),
+            json!([true]),
+            json!(36.5),
+        )
+    );
+    let checks: Vec<(Uuid, bool)> = admin()
+        .await
+        .query(
+            "SELECT item_id, checked FROM alc_api.tenko_carrying_item_checks WHERE session_id = $1",
+            &[&c["id"].as_str().unwrap().parse::<Uuid>().unwrap()],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    assert_eq!(checks, vec![(item, true)]);
+    // 携行品の段で中断 → 携行品から (マスタがあるので)。日常点検までを写す
+    let mut before_carry = carried.to_vec();
+    before_carry.pop();
+    let carry = sess(
+        t,
+        emp,
+        "pre_operation",
+        "自動点呼",
+        "interrupted",
+        &with(&before_carry),
+    )
+    .await;
+    let c = send(&app, "POST", &cont(carry), t, Some(body()))
+        .await
+        .json();
+    assert_eq!(
+        (c["status"].clone(), c["carrying_items_checked"].clone()),
+        (json!("carrying_items_pending"), Value::Null)
+    );
+    // 写した体温が有効時間 (30 分) を過ぎていれば測り直しから
+    let mut stale = carried.to_vec();
+    stale[1] = ("medical_measured_at", "'2026-10-22T20:00:00Z'");
+    let old = sess(
+        t,
+        emp,
+        "pre_operation",
+        "自動点呼",
+        "interrupted",
+        &with(&stale),
+    )
+    .await;
+    let c = send(&app, "POST", &cont(old), t, Some(body())).await.json();
+    assert_eq!(c["status"], "medical_pending");
+    assert_eq!(resume_events(old).await[0].5, "medical_pending");
+
+    // 4. 指示の確認の段で中断 (アルコール済み) → 指示の確認から。親の測定をそのまま指す (アルコールの値も)
+    let mut measured = carried.to_vec();
+    measured.push(("result", "'normal'"));
+    let instr = sess(
+        t,
+        emp,
+        "pre_operation",
+        "自動点呼",
+        "interrupted",
+        &with(&measured),
+    )
+    .await;
+    let p = send(
+        &app,
+        "GET",
+        &format!("/api/tenko/sessions/{instr}"),
+        t,
+        None,
+    )
+    .await
+    .json();
+    let c = send(&app, "POST", &cont(instr), t, Some(body()))
+        .await
+        .json();
+    assert_eq!(
+        (
+            c["status"].clone(),
+            c["measurement_id"].clone(),
+            c["alcohol_result"].clone()
+        ),
+        (
+            json!("instruction_pending"),
+            p["measurement_id"].clone(),
+            json!("normal")
+        )
+    );
+
+    // 5. 業務後: アルコールの前 → アルコールから (新しい測定) / 後 → 運行報告から (親の測定)
+    let post = sess(
+        t,
+        emp,
+        "post_operation",
+        "自動点呼",
+        "interrupted",
+        &with(&[]),
+    )
+    .await;
+    let c = send(&app, "POST", &cont(post), t, Some(body()))
+        .await
+        .json();
+    assert_eq!(c["status"], "identity_verified");
+    assert!(c["measurement_id"].is_string());
+    let post2 = sess(
+        t,
+        emp,
+        "post_operation",
+        "自動点呼",
+        "interrupted",
+        &with(&[("result", "'normal'")]),
+    )
+    .await;
+    let p = send(
+        &app,
+        "GET",
+        &format!("/api/tenko/sessions/{post2}"),
+        t,
+        None,
+    )
+    .await
+    .json();
+    let c = send(&app, "POST", &cont(post2), t, Some(body()))
+        .await
+        .json();
+    assert_eq!(
+        (c["status"].clone(), c["measurement_id"].clone()),
+        (json!("report_pending"), p["measurement_id"].clone())
+    );
+
+    // 6. 子が測り直してまた許容外なら、子がまた中断する (運行管理者の再開は子の点呼に対して)
+    baseline(t, emp).await;
+    let got = send(
+        &app,
+        "PUT",
+        &format!("/api/tenko/sessions/{child}/medical"),
+        t,
+        Some(json!({ "temperature": 36.6, "systolic": 175, "diastolic": 80 })),
+    )
+    .await
+    .json();
+    assert_eq!(
+        (got["status"].clone(), got["systolic"].clone()),
+        (json!("interrupted"), json!(175))
+    );
+    // 親の測定は変わらない
+    assert_eq!(
+        measurement_values(&before["measurement_id"], "2026-10-22T21:50:00Z", "").await,
+        parent_values
+    );
+}
+
+/// 親の点呼は同じテナントの点呼だけを指せる (alc-migrations 259 の複合の外部キー)。自分自身も指せない
+#[tokio::test]
+async fn parent_session_must_be_same_tenant() {
+    let t = tenant().await;
+    let other = tenant().await;
+    let emp = employee(t, "点呼 親").await;
+    let emp2 = employee(other, "点呼 他社").await;
+    let parent = sess(t, emp, "pre_operation", "自動点呼", "interrupted", &[]).await;
+    let db = admin().await;
+    let insert = "INSERT INTO alc_api.tenko_sessions (tenant_id, employee_id, tenko_type, tenko_method, status, parent_session_id) \
+                  VALUES ($1, $2, 'pre_operation', '自動点呼', 'medical_pending', $3)";
+    let err = db
+        .execute(insert, &[&other, &emp2, &parent])
+        .await
+        .unwrap_err();
+    assert_eq!(err.code().map(|c| c.code()), Some("23503"));
+    // 同じテナントなら指せる。2 件目は部分 UNIQUE で断る
+    db.execute(insert, &[&t, &emp, &parent]).await.unwrap();
+    let err = db.execute(insert, &[&t, &emp, &parent]).await.unwrap_err();
+    assert_eq!(err.code().map(|c| c.code()), Some("23505"));
+    let err = db
+        .execute(
+            "UPDATE alc_api.tenko_sessions SET parent_session_id = id WHERE id = $1",
+            &[&parent],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code().map(|c| c.code()), Some("23514"));
 }
 
 /// 運行管理者の判定 (rust の device_dev_axis_test の点呼の検査を含む)
@@ -2234,6 +2713,29 @@ async fn record_failure_does_not_close() {
     assert_eq!((d.status, d.json()), (500, record_failed.clone()));
     assert_eq!(session_status(id).await, "instruction_pending");
     assert_eq!(failures(id).await, want_failure);
+
+    // 手動の中断 (中断した点呼はもう続かないので記録を書いて閉じる)
+    let id = sess(
+        t,
+        emp,
+        "pre_operation",
+        "自動点呼",
+        "daily_inspection_pending",
+        &[reject],
+    )
+    .await;
+    let i = send(
+        &app,
+        "POST",
+        &format!("/api/tenko/sessions/{id}/interrupt"),
+        t,
+        Some(json!({ "reason": "体調" })),
+    )
+    .await;
+    assert_eq!((i.status, i.json()), (500, record_failed.clone()));
+    assert_eq!(session_status(id).await, "daily_inspection_pending");
+    assert_eq!(failures(id).await, want_failure);
+    assert!(events(&app).is_empty());
 
     // 運行報告 (業務後の完了)・安全判定の中断・日常点検 NG も同じ
     let ng = json!({ "brakes": "ng", "tires": "ok", "lights": "ok", "steering": "ok", "wipers": "ok", "mirrors": "ok", "horn": "ok", "seatbelts": "ok" });
@@ -3120,11 +3622,13 @@ async fn manager_key_cancel_interrupt_resume_scope() {
             "{method}"
         );
         let r = send_h(&app, "POST", &u(s, "resume"), t, &key, reason()).await;
+        // 親は中断のまま (続きはキオスクの子の点呼)。再開後の段は子が始める段
         assert_eq!(
             (r.status, r.json()["status"].clone()),
-            (200, json!("daily_inspection_pending")),
+            (200, json!("interrupted")),
             "{method}"
         );
+        assert_eq!(resume_events(s).await[0].5, "medical_pending", "{method}");
         let c = send_h(&app, "POST", &u(s, "cancel"), t, &key, reason()).await;
         assert_eq!(
             (c.status, c.json()["status"].clone()),
@@ -3134,7 +3638,7 @@ async fn manager_key_cancel_interrupt_resume_scope() {
         assert_eq!(session_status(s).await, "cancelled", "{method}");
     }
 
-    // 本番の席の鍵: IT点呼 は中断 → 再開 → 取り消しまで通る
+    // 本番の席の鍵: IT点呼 は中断 → 再開 → 取り消しまで通る (子の点呼は始められないので、再開は記録だけで中断のまま)
     let it = sess(t, emp, "normal", "IT点呼", "self_declaration_pending", &[]).await;
     let i = send_h(&app, "POST", &u(it, "interrupt"), t, &key, reason())
         .await
@@ -3149,12 +3653,9 @@ async fn manager_key_cancel_interrupt_resume_scope() {
             r["resumed_by_user_id"].clone(),
             r["resumed_by_name"].clone()
         ),
-        (
-            json!("daily_inspection_pending"),
-            Value::Null,
-            json!("席 管理者")
-        )
+        (json!("interrupted"), Value::Null, json!("席 管理者"))
     );
+    assert_eq!(resume_events(it).await[0].5, "interrupted");
     let c = send_h(&app, "POST", &u(it, "cancel"), t, &key, reason())
         .await
         .json();
@@ -3175,9 +3676,9 @@ async fn manager_key_cancel_interrupt_resume_scope() {
     let r = send_h(&app, "POST", &u(auto, "resume"), t, &dev_key, reason())
         .await
         .json();
-    assert_eq!(r["status"], "daily_inspection_pending");
+    assert_eq!(r["status"], "interrupted");
     // 開発用の端末の再開は開発用の軸の記録 (席の鍵なので再開した利用者は NULL)
-    let mut want = manager_event("席から", None, "席 管理者", "daily_inspection_pending");
+    let mut want = manager_event("席から", None, "席 管理者", "medical_pending");
     want.6 = true;
     assert_eq!(resume_events(auto).await, vec![want]);
 }
@@ -3255,25 +3756,18 @@ async fn medical_validity_window() {
         200
     );
 
-    // 管理者の再開: 未測定で過ぎていれば測り直し。新しければ従来の再開先。アルコール測定済みなら戻さない
-    let resume = |id: Uuid| format!("/api/tenko/sessions/{id}/resume");
-    let body = Some(json!({ "reason": "確認済み" }));
+    // 運行管理者が再開した点呼の続き (子の点呼。Refs alc-app#676): 写した体温が過ぎていれば測り直し、新しければ
+    // 中断した段から。アルコール測定済みなら戻さない。記録の再開先は測り直しへ戻した後の子の status
+    let selfr = |id: Uuid| format!("/api/tenko/sessions/{id}/self-resume");
+    let body =
+        Some(json!({ "reason": "電池切れ", "identity": { "employee_id": emp, "method": "vein" } }));
+    let resumed = [("resumed_at", "NOW()"), ("resumed_by_name", "'運行 太郎'")];
+    let with = |extra: &[(&'static str, &'static str)]| -> Vec<(&'static str, &'static str)> {
+        resumed.iter().chain(extra.iter()).copied().collect()
+    };
     for (extra, want) in [
         (("medical_measured_at", old), "medical_pending"),
-        (("medical_measured_at", fresh), "daily_inspection_pending"),
-    ] {
-        let id = sess(t, emp, "pre_operation", "自動点呼", "interrupted", &[extra]).await;
-        let r = send_h(&app, "POST", &resume(id), t, &admin_headers(), body.clone()).await;
-        assert_eq!(r.json()["status"], want);
-        assert_eq!(session_status(id).await, want);
-        // 記録の再開先は測り直しへ戻した後の status (応答と同じ)
-        assert_eq!(resume_events(id).await[0].5, want);
-    }
-    // 血圧は血圧の時刻で見る (alc-migrations 222): 体温が新しくても、写した血圧が前日 (日本時間) なら測り直し。
-    // 同じ日なら従来の再開先 (体温の 30 分を過ぎた 20:00Z でも血圧は当日中で有効)
-    for (bp_at, want) in [
-        ("'2026-10-22T14:00:00Z'", "medical_pending"),
-        ("'2026-10-22T20:00:00Z'", "daily_inspection_pending"),
+        (("medical_measured_at", fresh), "self_declaration_pending"),
     ] {
         let id = sess(
             t,
@@ -3281,15 +3775,36 @@ async fn medical_validity_window() {
             "pre_operation",
             "自動点呼",
             "interrupted",
-            &[
+            &with(&[extra]),
+        )
+        .await;
+        let r = send(&app, "POST", &selfr(id), t, body.clone()).await;
+        assert_eq!(r.json()["status"], want);
+        assert_eq!(resume_events(id).await[0].5, want);
+        // 親は中断のまま
+        assert_eq!(session_status(id).await, "interrupted");
+    }
+    // 血圧は血圧の時刻で見る (alc-migrations 222): 体温が新しくても、写した血圧が前日 (日本時間) なら測り直し。
+    // 同じ日なら中断した段から (体温の 30 分を過ぎた 20:00Z でも血圧は当日中で有効)
+    for (bp_at, want) in [
+        ("'2026-10-22T14:00:00Z'", "medical_pending"),
+        ("'2026-10-22T20:00:00Z'", "self_declaration_pending"),
+    ] {
+        let id = sess(
+            t,
+            emp,
+            "pre_operation",
+            "自動点呼",
+            "interrupted",
+            &with(&[
                 ("medical_measured_at", fresh),
                 ("systolic", "120"),
                 ("diastolic", "80"),
                 ("bp_measured_at", bp_at),
-            ],
+            ]),
         )
         .await;
-        let r = send_h(&app, "POST", &resume(id), t, &admin_headers(), body.clone()).await;
+        let r = send(&app, "POST", &selfr(id), t, body.clone()).await;
         assert_eq!(r.json()["status"], want, "{bp_at}");
     }
     let measured = sess(
@@ -3298,50 +3813,17 @@ async fn medical_validity_window() {
         "pre_operation",
         "自動点呼",
         "interrupted",
-        &[("medical_measured_at", old), ("result", "'pass'")],
+        &with(&[
+            ("medical_measured_at", old),
+            ("self_declaration", "'{}'"),
+            ("safety_judgment", "'{\"status\": \"pass\"}'"),
+            ("daily_inspection", "'{}'"),
+            ("result", "'pass'"),
+        ]),
     )
     .await;
-    let r = send_h(&app, "POST", &resume(measured), t, &admin_headers(), body).await;
-    assert_eq!(r.json()["status"], "daily_inspection_pending");
-
-    // キオスクの自己再開: 状態はそのまま、ただし過ぎていれば測り直し (測り直し中の再送は何もしない)
-    let selfr = |id: Uuid| format!("/api/tenko/sessions/{id}/self-resume");
-    let body =
-        Some(json!({ "reason": "電池切れ", "identity": { "employee_id": emp, "method": "vein" } }));
-    for (status, extra, want) in [
-        (
-            "daily_inspection_pending",
-            ("medical_measured_at", old),
-            "medical_pending",
-        ),
-        (
-            "medical_pending",
-            ("medical_measured_at", old),
-            "medical_pending",
-        ),
-        (
-            "daily_inspection_pending",
-            ("medical_measured_at", fresh),
-            "daily_inspection_pending",
-        ),
-    ] {
-        // 自己再開は運行管理者が再開した点呼だけ受ける
-        let id = sess(
-            t,
-            emp,
-            "pre_operation",
-            "自動点呼",
-            status,
-            &[
-                extra,
-                ("resumed_at", "NOW()"),
-                ("resumed_by_name", "'運行 太郎'"),
-            ],
-        )
-        .await;
-        let r = send(&app, "POST", &selfr(id), t, body.clone()).await;
-        assert_eq!(r.json()["status"], want);
-    }
+    let r = send(&app, "POST", &selfr(measured), t, body).await;
+    assert_eq!(r.json()["status"], "instruction_pending");
 
     // 携行品の確認の後 (アルコールの段の直前)
     let carry = |id: Uuid| format!("/api/tenko/sessions/{id}/carrying-items");
@@ -3463,11 +3945,11 @@ async fn resume_name_alternative_measure_and_self_resume_after_manager() {
     .json();
     assert_eq!(r["resumed_by_name"], "運行 太郎");
 
-    // キオスクの自己再開は管理者が再開済みでも受け、再開の時刻・理由・管理者を上書きしない
+    // キオスクの自己再開 (子の点呼): 親の再開の時刻・理由・管理者を写し、親は変えない
     let before = admin()
         .await
         .query_one(
-            "SELECT resumed_at::text, resume_reason, resumed_by_user_id FROM alc_api.tenko_sessions WHERE id = $1",
+            "SELECT resumed_at::text, resume_reason, resumed_by_user_id, updated_at::text FROM alc_api.tenko_sessions WHERE id = $1",
             &[&id2],
         )
         .await
@@ -3482,63 +3964,85 @@ async fn resume_name_alternative_measure_and_self_resume_after_manager() {
     .await;
     assert_eq!(got.status, 200);
     let j = got.json();
+    let child: Uuid = j["id"].as_str().unwrap().parse().unwrap();
     assert_eq!(
         (
             j["resume_reason"].clone(),
             j["resumed_by_user_id"].clone(),
             j["resumed_by_name"].clone(),
-            j["status"].clone()
+            j["status"].clone(),
+            j["parent_session_id"].clone(),
         ),
         (
             json!("確認"),
             json!(before.get::<_, Option<Uuid>>(2).map(|u| u.to_string())),
             json!("運行 太郎"),
-            json!("daily_inspection_pending")
+            json!("medical_pending"),
+            json!(id2),
         )
     );
     let after = admin()
         .await
         .query_one(
-            "SELECT resumed_at::text FROM alc_api.tenko_sessions WHERE id = $1",
+            "SELECT resumed_at::text, updated_at::text, status FROM alc_api.tenko_sessions WHERE id = $1",
             &[&id2],
         )
         .await
         .unwrap();
-    assert_eq!(after.get::<_, String>(0), before.get::<_, String>(0));
-    // 再開の記録は運行管理者の再開とキオスクの自己再開で 1 行ずつ (自己再開は本人確認の方法を写し、利用者・氏名は空)
-    let manager_row = manager_event(
-        "確認",
-        Some(ADMIN_USER),
-        "運行 太郎",
-        "daily_inspection_pending",
+    assert_eq!(
+        (
+            after.get::<_, String>(0),
+            after.get::<_, String>(1),
+            after.get::<_, String>(2)
+        ),
+        (
+            before.get::<_, String>(0),
+            before.get::<_, String>(3),
+            "interrupted".to_owned()
+        )
     );
+    // 再開の記録は親に、運行管理者の再開とキオスクの自己再開で 1 行ずつ (自己再開は本人確認の方法を写し、利用者・氏名は空)
+    let manager_row = manager_event("確認", Some(ADMIN_USER), "運行 太郎", "medical_pending");
     let self_row: ResumeEvent = (
         "self".to_owned(),
         Some("キオスクから".to_owned()),
         None,
         None,
         Some("vein".to_owned()),
-        "daily_inspection_pending".to_owned(),
+        "medical_pending".to_owned(),
         false,
     );
     assert_eq!(
         resume_events(id2).await,
         vec![manager_row.clone(), self_row.clone()]
     );
-    // もう一度中断して再開すると行が増え、前の再開は残る
+    // 子をもう一度中断して再開すると、子の点呼に行が付き、親の再開の記録は残る
     let i = send(
         &app,
         "POST",
-        &format!("/api/tenko/sessions/{id2}/interrupt"),
+        &format!("/api/tenko/sessions/{child}/interrupt"),
         t,
         Some(json!({ "reason": "再び体調" })),
     )
     .await;
     assert_eq!(i.json()["status"], "interrupted");
+    // 子は親の再開の欄を写しているが、子の中断はまだ運行管理者が再開していない (キオスクからは続けられない)
+    let got = send(
+        &app,
+        "POST",
+        &format!("/api/tenko/sessions/{child}/self-resume"),
+        t,
+        Some(json!({ "reason": "キオスクから", "identity": { "employee_id": emp, "method": "vein" } })),
+    )
+    .await;
+    assert_eq!(
+        (got.status, got.json()["error"].clone()),
+        (400, json!("manager_resume_required"))
+    );
     let r = send_h(
         &app,
         "POST",
-        &resume(id2),
+        &resume(child),
         t,
         &key,
         Some(json!({ "reason": "再確認", "resumed_by_name": "運行 次郎" })),
@@ -3546,13 +4050,15 @@ async fn resume_name_alternative_measure_and_self_resume_after_manager() {
     .await;
     assert_eq!(r.status, 200);
     assert_eq!(
-        resume_events(id2).await,
-        vec![
-            manager_row,
-            self_row,
-            manager_event("再確認", None, "運行 次郎", "daily_inspection_pending"),
-        ]
+        resume_events(child).await,
+        vec![manager_event(
+            "再確認",
+            None,
+            "運行 次郎",
+            "medical_pending"
+        )]
     );
+    assert_eq!(resume_events(id2).await, vec![manager_row, self_row]);
 
     // 代替措置: 取り消しの本文に付き、記録 (record_data) にも入る。無ければ NULL
     let c1 = sess(t, emp, "pre_operation", "自動点呼", "medical_pending", &[]).await;
@@ -5107,8 +5613,8 @@ async fn stand_bp_over_tolerance_interrupts() {
 }
 
 /// 体温が基準値の許容幅を外れた自動点呼は `PUT …/medical` で中断し `tenko_interrupted` (理由の語つき) を渡す。
-/// 運行管理者が再開すると**自動点呼のまま**自己申告の段から続ける (遠隔点呼へは切り替えず `tenko_escalated` も渡さない。
-/// 切り替えはキオスクの「遠隔点呼へ移行」= escalate-remote)。再開の後の安全判定は体温・血圧では中断しない
+/// 運行管理者が再開しても親は中断のまま (遠隔点呼へは切り替えず `tenko_escalated` も渡さない。切り替えはキオスクの
+/// 「遠隔点呼へ移行」= escalate-remote)。続きは**自動点呼のまま**の子の点呼で、体温・血圧の測り直しから (また許容外なら中断)
 #[tokio::test]
 async fn temperature_over_tolerance_interrupts_then_manager_resume_stays_auto() {
     let app = app().await;
@@ -5182,15 +5688,11 @@ async fn temperature_over_tolerance_interrupts_then_manager_resume_stays_auto() 
         )
     );
 
-    // 運行管理者の再開 → 自動点呼のまま自己申告の段から続ける
+    // 運行管理者の再開 → 親は中断のまま (遠隔点呼へは切り替えない)。子は体温・血圧の測り直しから
     let r = resume(id, KEY).await;
     assert_eq!(
         method(&r),
-        (
-            json!("self_declaration_pending"),
-            json!("自動点呼"),
-            Value::Null
-        )
+        (json!("interrupted"), json!("自動点呼"), Value::Null)
     );
     assert_eq!(r["escalated_to_remote_at"], Value::Null);
     assert_eq!(r["resumed_by_name"], "運行 太郎");
@@ -5200,15 +5702,64 @@ async fn temperature_over_tolerance_interrupts_then_manager_resume_stays_auto() 
             "通話で確認した",
             None,
             "運行 太郎",
-            "self_declaration_pending"
+            "medical_pending"
         )]
     );
     assert!(events(&app).is_empty());
-    // 再開の後の安全判定は体温では中断しない (差は残す)
+    let c = send(
+        &app,
+        "POST",
+        &format!("/api/tenko/sessions/{id}/self-resume"),
+        t,
+        Some(json!({ "reason": "再開", "identity": { "employee_id": emp, "method": "vein" } })),
+    )
+    .await
+    .json();
+    assert_eq!(
+        method(&c),
+        (json!("medical_pending"), json!("自動点呼"), Value::Null)
+    );
+    let child: Uuid = c["id"].as_str().unwrap().parse().unwrap();
+    // 測り直しでまた許容外なら、子がまた中断する (体温・血圧を除かない。ユーザー決定 2026-12-15)
+    let m = put(
+        child,
+        &[],
+        json!({ "temperature": 37.2, "systolic": 120, "diastolic": 80 }),
+    )
+    .await;
+    assert_eq!(
+        (method(&m), m["safety_judgment"]["failed_items"].clone()),
+        (
+            (json!("interrupted"), json!("自動点呼"), Value::Null),
+            json!(["temperature"])
+        )
+    );
+    assert_eq!(events(&app)[0].0, "tenko_interrupted");
+    // 測り直して平時の範囲なら自己申告の段へ (安全判定も通る)
+    let r = resume(child, KEY).await;
+    assert_eq!(r["status"], "interrupted");
+    let c2 = send(
+        &app,
+        "POST",
+        &format!("/api/tenko/sessions/{child}/self-resume"),
+        t,
+        Some(json!({ "reason": "再開", "identity": { "employee_id": emp, "method": "vein" } })),
+    )
+    .await
+    .json();
+    let grandchild: Uuid = c2["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(c2["parent_session_id"], json!(child));
+    let m = put(
+        grandchild,
+        &[],
+        json!({ "temperature": 36.6, "systolic": 120, "diastolic": 80 }),
+    )
+    .await;
+    assert_eq!(m["status"], "self_declaration_pending");
     let s = send(
         &app,
         "PUT",
-        &format!("/api/tenko/sessions/{id}/self-declaration"),
+        &format!("/api/tenko/sessions/{grandchild}/self-declaration"),
         t,
         Some(json!({ "illness": false, "fatigue": false, "sleep_deprivation": false })),
     )
@@ -5218,18 +5769,6 @@ async fn temperature_over_tolerance_interrupts_then_manager_resume_stays_auto() 
         (s["status"].clone(), s["safety_judgment"]["status"].clone()),
         (json!("daily_inspection_pending"), json!("pass"))
     );
-    // もう一度中断して再開しても切り替えない (自己申告が済んでいるので日常点検から)
-    send(
-        &app,
-        "POST",
-        &format!("/api/tenko/sessions/{id}/interrupt"),
-        t,
-        Some(json!({ "reason": "再び体調" })),
-    )
-    .await;
-    events(&app);
-    let r = resume(id, KEY).await;
-    assert_eq!(r["status"], "daily_inspection_pending");
     assert!(events(&app).is_empty());
 
     // 血圧も外れていれば血圧の語 (中断の知らせ)。再開しても切り替えない
@@ -5243,11 +5782,7 @@ async fn temperature_over_tolerance_interrupts_then_manager_resume_stays_auto() 
     );
     assert_eq!(
         method(&resume(id, KEY).await),
-        (
-            json!("self_declaration_pending"),
-            json!("自動点呼"),
-            Value::Null
-        )
+        (json!("interrupted"), json!("自動点呼"), Value::Null)
     );
     assert!(events(&app).is_empty());
 
@@ -5272,11 +5807,7 @@ async fn temperature_over_tolerance_interrupts_then_manager_resume_stays_auto() 
     ];
     assert_eq!(
         method(&resume(id, DEV_KEY).await),
-        (
-            json!("self_declaration_pending"),
-            json!("自動点呼"),
-            Value::Null
-        )
+        (json!("interrupted"), json!("自動点呼"), Value::Null)
     );
     assert!(events(&app).is_empty());
 
@@ -5589,8 +6120,8 @@ async fn vitals_auto_remote_option_escalates_at_medical() {
     assert_eq!(medical(id, body).await["status"], "interrupted");
 }
 
-/// 許容外で中断した点呼は運転者の自己再開 (`self-resume`) では続けられず (中断中は `session_not_resumable`)、切り替えもしない (運行管理者の再開が先)。
-/// 申告で中断した自動点呼を運行管理者が再開しても切り替えない
+/// 許容外で中断した点呼は運転者の自己再開 (`self-resume`) では続けられず (運行管理者の再開が先: `manager_resume_required`)、
+/// 切り替えもしない。申告で中断した自動点呼を運行管理者が再開しても切り替えない (親は中断のまま、子は自己申告から)
 #[tokio::test]
 async fn vitals_interrupt_not_escalated_by_self_resume() {
     let app = app().await;
@@ -5621,7 +6152,7 @@ async fn vitals_interrupt_not_escalated_by_self_resume() {
     .await;
     assert_eq!(
         (r.status, r.json()["error"].clone()),
-        (400, json!("session_not_resumable"))
+        (400, json!("manager_resume_required"))
     );
     let row = admin()
         .await
@@ -5644,7 +6175,7 @@ async fn vitals_interrupt_not_escalated_by_self_resume() {
     assert!(resume_events(id).await.is_empty());
     assert!(events(&app).is_empty());
 
-    // 申告 (疲労) で中断した自動点呼は、運行管理者が再開しても自動点呼のまま (今どおりの再開先)
+    // 申告 (疲労) で中断した自動点呼は、運行管理者が再開しても自動点呼のまま (子は自己申告から)
     let id = sess(
         t,
         emp,
@@ -5655,6 +6186,7 @@ async fn vitals_interrupt_not_escalated_by_self_resume() {
             ("temperature", "36.5"),
             ("systolic", "120"),
             ("diastolic", "80"),
+            ("medical_measured_at", "'2026-10-22T21:50:00Z'"),
         ],
     )
     .await;
@@ -5685,12 +6217,9 @@ async fn vitals_interrupt_not_escalated_by_self_resume() {
             r["tenko_method"].clone(),
             r["remote_escalation_reason"].clone()
         ),
-        (
-            json!("daily_inspection_pending"),
-            json!("自動点呼"),
-            Value::Null
-        )
+        (json!("interrupted"), json!("自動点呼"), Value::Null)
     );
+    assert_eq!(resume_events(id).await[0].5, "self_declaration_pending");
     assert!(events(&app).is_empty());
 }
 

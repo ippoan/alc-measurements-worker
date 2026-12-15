@@ -145,6 +145,7 @@ async fn migrate(su: &Client) {
         "_tenko_sessions_identity_method.sql",
         "_measurements_tenko_pending.sql",
         "_tenko_sessions_judgment_pending.sql",
+        "_tenko_sessions_parent_session.sql",
     ] {
         assert!(
             files

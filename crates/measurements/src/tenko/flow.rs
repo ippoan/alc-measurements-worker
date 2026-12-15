@@ -10,8 +10,12 @@
 //! - アルコールの段は [`super::alcohol`]、運行管理者の判定は [`super::judgment`]
 //! - 自己点検表の不足を埋める口と規則 (alc-migrations 204): `PUT …/vehicle` (車両番号。車検証の登録番号 / 予定 / 手入力)、
 //!   測定の有効時間 (社員の基準値。`PUT …/medical` は過ぎた測定を 400 `measurement_expired`、再開・自己再開・アルコールの段の
-//!   直前へ進める段は未測定のアルコールで有効時間を過ぎていれば `medical_pending` へ戻す)、`self-resume` は運行管理者が再開した
-//!   点呼を 1 回だけ受け (運転者が自分で止めた点呼は 400 `manager_resume_required`。再開の時刻・理由は上書きしない)、`resume` は再開した運行管理者の氏名 (`resumed_by_name`)、`cancel` は代替措置
+//!   直前へ進める段は未測定のアルコールで有効時間を過ぎていれば `medical_pending` へ戻す)、`resume` は再開した運行管理者の氏名 (`resumed_by_name`)、`cancel` は代替措置
+//! - 中断の再開は**中断した点呼 (親) に結ぶ新しい点呼 (子)** (alc-migrations 259 `parent_session_id`。ユーザー決定 2026-12-15。
+//!   Refs alc-app#676): `resume` (運行管理者) は親を `interrupted` のまま再開の欄だけ書く。`self-resume` (キオスク、本人確認つき) は
+//!   運行管理者が再開した親 1 件に子を 1 件作り ([`ChildSession`])、子は中断した段 ([`child_start`]) から始めて前の段の結果を写す
+//!   (運転者が自分で止めた点呼は 400 `manager_resume_required`)。親の点呼と測定は変えない。手動の中断も点呼の記録を書いて閉じる。
+//!   一覧と 1 件取得は `parent_session_id`・`child_session_id` を足す (`TenkoSession` には足さない)
 //! - 乗務員のやり直し (理由が `乗務員が最初からやり直した`) の取消は、予定を未消費に戻す (同じ予定でやり直せるように。
 //!   それ以外の理由の取消は予定を消費したまま)
 //! - 再開 (`resume`・`self-resume`) のたびに `tenko_resume_events` (alc-migrations 255) へ 1 行 (同じ transaction。書けなければ
@@ -20,8 +24,8 @@
 //!   自動点呼は遠隔点呼として続ける (dev 端末は切り替えない)。結んだ血圧か体温が平時の値 (基準値) の許容幅を超えた自動点呼は
 //!   **中断する** (安全判定の中断と同じ書き方・`tenko_interrupted`。dev 端末でも)。中断の後はキオスクが 2 択を出す:
 //!   「遠隔点呼へ移行」= `PUT …/escalate-remote` で同じ transaction のうちに自己申告の段へ戻して遠隔点呼へ切り替え、
-//!   `tenko_escalated` を渡す (再開の記録も 1 行) / 「中断」= 運行管理者の再開 (`resume`) を待ち、**自動点呼のまま**自己申告の
-//!   段から続ける。どちらの後も安全判定は体温・血圧では中断しない。企業オプション「自動で遠隔点呼へ」
+//!   `tenko_escalated` を渡す (再開の記録も 1 行) / 「中断」= 運行管理者の再開 (`resume`) を待ち、**自動点呼のまま**の子の点呼で
+//!   体温・血圧の測り直しから (また許容外なら中断)。遠隔点呼へ移行した後の安全判定は体温・血圧では中断しない。企業オプション「自動で遠隔点呼へ」
 //!   (`tenko_settings.vitals_auto_remote`、alc-migrations 258。行が無ければ false) が true のテナントは中断せず、医療の段で
 //!   そのまま遠隔点呼へ切り替えて `tenko_escalated` を渡す (ユーザー決定 2026-12-14。Refs alc-app#676)。
 //!   `GET /tenko/sessions/{id}` は業務前の `medical_pending` のときだけ、結ぶ予定の血圧 `stand_bp` ([`StandBpPreview`] か null) と
@@ -319,9 +323,21 @@ pub struct ListedSession {
     pub session: TenkoSession,
     pub device_id: Option<String>,
     pub bp_measured_at: Option<DateTime<Utc>>,
+    /// この点呼が続きとして結ぶ中断した点呼 (親。alc-migrations 259。無ければ null)
+    pub parent_session_id: Option<Uuid>,
+    /// この点呼の続きの点呼 (子。無ければ null)
+    pub child_session_id: Option<Uuid>,
 }
 
 impl TxOutput for ListedSession {}
+
+/// 中断した点呼から作った子の点呼 (`self-resume` の応答)。`parent_session_id` は中断した点呼 (親)
+#[derive(Debug, Serialize)]
+pub struct ChildSession {
+    #[serde(flatten)]
+    pub session: TenkoSession,
+    pub parent_session_id: Uuid,
+}
 
 /// rust の `TenkoSessionsResponse`
 #[derive(Debug, Serialize)]
@@ -375,7 +391,9 @@ pub mod sql {
     pub const LIST: &str = concatcp!(
         "SELECT ",
         SESSION_COLUMNS,
-        ", m.device_id, m.bp_measured_at FROM alc_api.tenko_sessions s",
+        ", m.device_id, m.bp_measured_at, s.parent_session_id, ",
+        CHILD_ID,
+        " FROM alc_api.tenko_sessions s",
         MEASUREMENT_JOIN,
         " WHERE ",
         WHERE,
@@ -387,6 +405,57 @@ pub mod sql {
 
     /// [`LIST`] の写した血圧の時刻の列の位置 (端末の直後)
     pub const LIST_BP_MEASURED_AT_COL: usize = LIST_DEVICE_COL + 1;
+
+    /// [`LIST`] の親の点呼の列の位置 (写した血圧の時刻の直後。続けて子の点呼)
+    pub const LIST_PARENT_COL: usize = LIST_BP_MEASURED_AT_COL + 1;
+
+    /// セッション `s` を親に持つ子の点呼の id (alc-migrations 259。親 1 件に子は 1 件まで。無ければ NULL)
+    pub const CHILD_ID: &str = "(SELECT c.id FROM alc_api.tenko_sessions c \
+         WHERE c.tenant_id = s.tenant_id AND c.parent_session_id = s.id)";
+
+    /// 1 件取得の親と子の点呼 (alc-migrations 259)。$1 id / $2 tenant_id → (parent_session_id, child_session_id)
+    pub const FAMILY: &str = concatcp!(
+        "SELECT s.parent_session_id, ",
+        CHILD_ID,
+        " FROM alc_api.tenko_sessions s WHERE s.id = $1 AND s.tenant_id = $2"
+    );
+
+    /// 中断した点呼 (親) に結ぶ子の点呼を作る (alc-migrations 259)。乗務員・予定・種別・方法・場所・責任者・車両・車検証・
+    /// 遠隔点呼への切り替えと、運行管理者の再開の欄は親から写す。本人確認は今回のもの。段より前の結果は印のときだけ写す。
+    /// $1 status / $2 identity_face_photo_url / $3 本人確認の方法 (`resume_identity_method`) / $4 measurement_id /
+    /// $5 自己申告と安全判定を写す / $6 日常点検を写す / $7 携行品を写す / $8 親の id / $9 tenant_id
+    pub const CREATE_CHILD: &str = concatcp!(
+        "WITH s AS (INSERT INTO alc_api.tenko_sessions (tenant_id, employee_id, schedule_id, tenko_type, tenko_method, \
+             status, identity_verified_at, identity_face_photo_url, location, responsible_manager_name, started_at, \
+             measurement_id, vehicle_number, vehicle_number_source, carins_cert_no, carins_vehicle_id, \
+             carins_expires_on, carins_matched_by, escalated_to_remote_at, remote_escalation_reason, \
+             self_declaration, safety_judgment, daily_inspection, carrying_items_checked, \
+             resumed_at, resume_reason, resumed_by_user_id, resumed_by_name, resume_identity_method, parent_session_id) \
+         SELECT p.tenant_id, p.employee_id, p.schedule_id, p.tenko_type, p.tenko_method, \
+             $1, NOW(), $2, p.location, p.responsible_manager_name, NOW(), \
+             $4, p.vehicle_number, p.vehicle_number_source, p.carins_cert_no, p.carins_vehicle_id, \
+             p.carins_expires_on, p.carins_matched_by, p.escalated_to_remote_at, p.remote_escalation_reason, \
+             CASE WHEN $5 THEN p.self_declaration END, CASE WHEN $5 THEN p.safety_judgment END, \
+             CASE WHEN $6 THEN p.daily_inspection END, CASE WHEN $7 THEN p.carrying_items_checked END, \
+             p.resumed_at, p.resume_reason, p.resumed_by_user_id, p.resumed_by_name, $3, p.id \
+         FROM alc_api.tenko_sessions p WHERE p.id = $8 AND p.tenant_id = $9",
+        RETURNING_SESSION
+    );
+
+    /// 子の新しい測定へ、親の測定の体温・血圧・脈拍と時刻を写す (時刻も同じなので測定台の「2 回まで」の数は増えない)。
+    /// $1 子の measurement_id / $2 親の measurement_id / $3 tenant_id
+    pub const COPY_VITALS: &str = "UPDATE alc_api.measurements c SET temperature = p.temperature, \
+             systolic = p.systolic, diastolic = p.diastolic, pulse = p.pulse, \
+             medical_measured_at = p.medical_measured_at, medical_manual_input = p.medical_manual_input, \
+             bp_measured_at = p.bp_measured_at, updated_at = NOW() \
+         FROM alc_api.measurements p \
+         WHERE c.id = $1 AND c.tenant_id = $3 AND p.id = $2 AND p.tenant_id = $3";
+
+    /// 子へ親の携行品の確認を写す。$1 子の id / $2 親の id
+    pub const COPY_CARRYING_CHECKS: &str = "INSERT INTO alc_api.tenko_carrying_item_checks \
+             (session_id, item_id, item_name, checked, checked_at) \
+         SELECT $1, item_id, item_name, checked, checked_at FROM alc_api.tenko_carrying_item_checks \
+         WHERE session_id = $2";
 
     /// 未消費の予定。$1 id / $2 tenant_id → employee_id, tenko_type, responsible_manager_name, vehicle_number
     pub const SCHEDULE_UNCONSUMED: &str =
@@ -534,20 +603,11 @@ pub mod sql {
         RETURNING_SESSION
     );
 
-    /// $1 status / $2 reason / $3 再開した管理者の user_id / $4 再開した運行管理者の氏名 / $5 id / $6 tenant_id
+    /// 運行管理者の再開。中断した点呼 (親) は `interrupted` のまま、再開の欄だけ書く (続きは子の点呼。alc-migrations 259)。
+    /// $1 reason / $2 再開した管理者の user_id / $3 再開した運行管理者の氏名 / $4 id / $5 tenant_id
     pub const RESUME: &str = concatcp!(
-        "WITH s AS (UPDATE alc_api.tenko_sessions SET status = $1, resumed_at = NOW(), resume_reason = $2, \
-             resumed_by_user_id = $3, resumed_by_name = $4, updated_at = NOW() \
-         WHERE id = $5 AND tenant_id = $6",
-        RETURNING_SESSION
-    );
-
-    /// 管理者が再開済みのセッションも受ける: 再開の時刻・理由・管理者は既にあれば上書きしない
-    /// (業務前 十三)。本人確認の方法は今回のものを残す。$1 reason / $2 user_id / $3 本人確認の方法 / $4 id / $5 tenant_id
-    pub const SELF_RESUME: &str = concatcp!(
-        "WITH s AS (UPDATE alc_api.tenko_sessions SET resumed_at = COALESCE(resumed_at, NOW()), \
-             resume_reason = COALESCE(resume_reason, $1), resumed_by_user_id = COALESCE(resumed_by_user_id, $2), \
-             resume_identity_method = $3, updated_at = NOW() \
+        "WITH s AS (UPDATE alc_api.tenko_sessions SET resumed_at = NOW(), resume_reason = $1, \
+             resumed_by_user_id = $2, resumed_by_name = $3, resume_identity_method = NULL, updated_at = NOW() \
          WHERE id = $4 AND tenant_id = $5",
         RETURNING_SESSION
     );
@@ -760,6 +820,10 @@ pub struct SessionWithStandBp {
     /// 点呼に写した測定台の血圧の時刻 (`measurements.bp_measured_at`。status を問わず出す。点呼の場で測った・
     /// 測定が無い・古い行は null)
     pub bp_measured_at: Option<DateTime<Utc>>,
+    /// この点呼が続きとして結ぶ中断した点呼 (親。alc-migrations 259。無ければ null)
+    pub parent_session_id: Option<Uuid>,
+    /// この点呼の続きの点呼 (子。無ければ null)
+    pub child_session_id: Option<Uuid>,
 }
 
 /// 体温の基準値と許容幅 (`GET /tenko/sessions/{id}` の `temperature_baseline`)
@@ -911,20 +975,13 @@ pub fn vitals_reason(failed_items: &[String]) -> Option<&'static str> {
 }
 
 /// 医療の段で体温・血圧の許容外により中断した自動点呼か。そうなら遠隔点呼へ切り替える理由の語を返す
-/// (乗務員の「遠隔点呼へ移行」= `escalate-remote` で切り替える。運行管理者の再開 [`resume_handler`] は自動点呼のまま自己申告の段へ)。印は中断の安全判定の `failed_items` (体温・血圧の項目)。
+/// (乗務員の「遠隔点呼へ移行」= `escalate-remote` で切り替える。運行管理者の再開 [`resume_handler`] の後は、子の点呼が体温・血圧の測り直しから)。印は中断の安全判定の `failed_items` (体温・血圧の項目)。
 /// 自己申告より前に中断したので自己申告は無い。切り替えた後は遠隔点呼なので二度は当たらない
 pub fn interrupted_for_vitals(s: &TenkoSession) -> Option<&'static str> {
     if s.status != "interrupted" {
         return None;
     }
     vitals_judgment_reason(s)
-}
-
-/// 体温・血圧の許容外で中断し、運行管理者の再開で自動点呼のまま自己申告の段へ戻った点呼か (自己申告の段の安全判定で
-/// 体温・血圧を理由にもう一度中断しないため。運行管理者は再開の前に確かめている)。印は中断の安全判定の `failed_items`
-/// (再開は判定を消さない) と `resumed_at`
-pub fn resumed_after_vitals(s: &TenkoSession) -> bool {
-    s.resumed_at.is_some() && vitals_judgment_reason(s).is_some()
 }
 
 /// 自己申告より前の自動点呼の安全判定が体温・血圧で引っかかっていれば、その理由の語
@@ -996,13 +1053,102 @@ pub fn finished_status(tenko_method: &str, schedule_id: Option<Uuid>) -> &'stati
     }
 }
 
-/// 管理者の再開先 (rust と同じ。日常点検が無ければ日常点検、自己申告が無ければ自己申告)
-pub fn resume_to(session: &TenkoSession) -> &'static str {
-    if session.daily_inspection.is_some() && session.self_declaration.is_none() {
-        "self_declaration_pending"
-    } else {
-        "daily_inspection_pending"
-    }
+/// 運行管理者がこの中断を再開済みで、まだキオスクが続けていないか (再開した運行管理者の氏名があり、本人確認の方法が無い)。
+/// 子の点呼は親の再開の欄と今回の本人確認の方法を写して始まるので、子がまた中断すると未再開に見える (運行管理者の再開が
+/// 改めて要る。再開 [`sql::RESUME`] は本人確認の方法を消す)
+pub fn manager_resumed(s: &TenkoSession) -> bool {
+    s.resumed_by_name.is_some() && s.resume_identity_method.is_none()
+}
+
+/// 中断した点呼 (親) から作る子の点呼の始め方 ([`child_start`])
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChildStart {
+    /// 子が始める段 (中断した段)
+    pub status: &'static str,
+    /// 自己申告と安全判定を親から写す
+    pub keep_declaration: bool,
+    /// 日常点検を親から写す
+    pub keep_inspection: bool,
+    /// 携行品の確認を親から写す
+    pub keep_carrying: bool,
+    /// 親の測定の体温・血圧を子の新しい測定へ写す
+    pub copy_vitals: bool,
+    /// 親の測定をそのまま指す (アルコールを測った後の段。以後その測定へ書く段は無いので親の値は変わらない)
+    pub share_measurement: bool,
+}
+
+/// 業務前の段の順 ([`child_start`] の段の番号 → status)
+const PRE_OPERATION_STAGES: [&str; 6] = [
+    "medical_pending",
+    "self_declaration_pending",
+    "daily_inspection_pending",
+    "carrying_items_pending",
+    super::alcohol::ALCOHOL_STATUS,
+    "instruction_pending",
+];
+
+/// 中断した点呼 (親) の欄から、子が始める段 (= 中断した段) と親から写すものを決める (alc-migrations 259。ユーザー決定
+/// 2026-12-15。Refs alc-app#676)。`has_carrying_items` はテナントの携行品のマスタがあるか (無ければ携行品の段は無い)。
+/// 業務前・業務後でない、または最後の段まで済んでいる点呼は `None`
+pub fn child_start(p: &TenkoSession, has_carrying_items: bool) -> Option<ChildStart> {
+    let alcohol_done = p.alcohol_result.is_some();
+    let stage = match p.tenko_type.as_str() {
+        "pre_operation" => {
+            let passed = p
+                .safety_judgment
+                .as_ref()
+                .and_then(|j| j.get("status"))
+                .and_then(Value::as_str)
+                == Some("pass");
+            if interrupted_for_vitals(p).is_some() || p.medical_measured_at.is_none() {
+                0
+            } else if p.self_declaration.is_none() || !passed {
+                1
+            } else if p.daily_inspection.is_none() {
+                2
+            } else if p.carrying_items_checked.is_none() && has_carrying_items {
+                3
+            } else if !alcohol_done {
+                4
+            } else if p.instruction_confirmed_at.is_none() {
+                5
+            } else {
+                return None;
+            }
+        }
+        "post_operation" if p.report_submitted_at.is_none() => {
+            return Some(ChildStart {
+                status: if alcohol_done {
+                    "report_pending"
+                } else {
+                    super::alcohol::ALCOHOL_STATUS
+                },
+                keep_declaration: false,
+                keep_inspection: false,
+                keep_carrying: false,
+                copy_vitals: false,
+                share_measurement: alcohol_done,
+            });
+        }
+        _ => return None,
+    };
+    Some(ChildStart {
+        status: PRE_OPERATION_STAGES[stage],
+        keep_declaration: stage > 1,
+        keep_inspection: stage > 2,
+        keep_carrying: stage > 3,
+        copy_vitals: (1..=4).contains(&stage),
+        share_measurement: stage > 4,
+    })
+}
+
+/// [`child_start`] を DB から: 業務前は携行品のマスタの有無を数える
+async fn child_start_of(tx: &TenantTx<'_>, p: &TenkoSession) -> Result<Option<ChildStart>, Error> {
+    let items: i64 = tx
+        .query_typed_one(sql::COUNT_CARRYING_ITEMS, &[(&p.tenant_id, Type::UUID)])
+        .await?
+        .get(0);
+    Ok(child_start(p, items > 0))
 }
 
 /// 本番の (dev でない) 運行管理者の鍵の要求か (管理者ログインは除く)。**判定 (judgment.rs) だけの範囲**: この鍵が判定できる点呼は
@@ -1028,6 +1174,8 @@ pub enum Flow {
     Session(Box<TenkoSession>, Option<Event>),
     /// 1 件取得の応答 (結ぶ予定の血圧を足す。webhook は無い)
     Got(Box<SessionWithStandBp>),
+    /// 中断した点呼から作った子の点呼 (`self-resume`。webhook は無い)
+    Child(Box<ChildSession>),
     /// 本文の無い status (rust の `StatusCode` だけの失敗)
     Status(StatusCode),
     /// 理由付きの失敗 (rust の `ApiError`。本文は `{"error","message"}` か `{"error"}`)
@@ -1278,6 +1426,7 @@ where
             (fire.map(Extension), Json(s)).into_response()
         }
         Ok(Flow::Got(s)) => Json(s).into_response(),
+        Ok(Flow::Child(s)) => Json(s).into_response(),
         Ok(Flow::Status(code)) => code.into_response(),
         Ok(Flow::Api(e)) => e.into_response(),
         Err(e) => {
@@ -1348,6 +1497,8 @@ pub async fn list(
                     session: TenkoSession::from_row(r),
                     device_id: r.get(sql::LIST_DEVICE_COL),
                     bp_measured_at: r.get(sql::LIST_BP_MEASURED_AT_COL),
+                    parent_session_id: r.get(sql::LIST_PARENT_COL),
+                    child_session_id: r.get(sql::LIST_PARENT_COL + 1),
                 })
                 .collect();
             Ok((total, sessions))
@@ -1403,11 +1554,16 @@ async fn get_handler(
                         .and_then(|r| r.get(0)),
                     None => None,
                 };
+                let family = tx
+                    .query_typed_one(sql::FAMILY, &[(&id, Type::UUID), (&tenant_id, Type::UUID)])
+                    .await?;
                 Ok(Flow::Got(Box::new(SessionWithStandBp {
                     session,
                     stand_bp,
                     temperature_baseline,
                     bp_measured_at,
+                    parent_session_id: family.get(0),
+                    child_session_id: family.get(1),
                 })))
             })
         },
@@ -1918,6 +2074,7 @@ async fn escalate_from_vitals_interrupt(
     insert_resume_event(
         tx,
         &s,
+        &s.status,
         ResumeEvent {
             kind: "self",
             reason: DRIVER_ESCALATE_REASON,
@@ -2217,10 +2374,9 @@ async fn self_declaration_handler(
                 // 体温・血圧の許容外で中断し、遠隔点呼へ切り替えた点呼は、体温・血圧ではもう中断しない
                 // (運行管理者は再開の前に確かめ、最後の通話でも確かめる。
                 // 疾病・疲労・睡眠不足の申告は今までどおり中断。ユーザー決定 2026-12-14)
-                // 運行管理者の再開で自動点呼のまま戻った点呼も同じ (運行管理者が再開の前に確かめた。ユーザー決定 2026-12-14)
-                if escalated_for_vitals(s.remote_escalation_reason.as_deref())
-                    || resumed_after_vitals(&cur)
-                {
+                // 運行管理者の再開で作った子の点呼は除かない (体温・血圧を測り直し、また許容外なら中断してよい。
+                // ユーザー決定 2026-12-15。Refs alc-app#676)
+                if escalated_for_vitals(s.remote_escalation_reason.as_deref()) {
                     judgment.excuse_vitals();
                 }
                 if judgment.status == "pass" {
@@ -2435,6 +2591,7 @@ async fn interrupt_handler(
     Json(body): Json<Reason>,
 ) -> Response {
     let at = now(&state);
+    let log = state.log.clone();
     run(
         state,
         tenant_id,
@@ -2449,16 +2606,17 @@ async fn interrupt_handler(
                 if is_terminal(&cur.status) {
                     return Ok(StatusCode::BAD_REQUEST.into());
                 }
-                let s = one(
-                    tx,
-                    sql::INTERRUPT,
-                    &[
-                        (&body.reason, Type::TEXT),
-                        (&id, Type::UUID),
-                        (&tenant_id, Type::UUID),
-                    ],
-                )
-                .await?;
+                // 中断した点呼はもう続かない (続きは運行管理者の再開の後の子の点呼) ので、ここで点呼の記録を書いて閉じる
+                // (安全判定の中断と同じ。書けなければ中断しない)
+                let args: [Arg<'_>; 3] = [
+                    (&body.reason, Type::TEXT),
+                    (&id, Type::UUID),
+                    (&tenant_id, Type::UUID),
+                ];
+                let s = match close_with_record(tx, one(tx, sql::INTERRUPT, &args), &log).await? {
+                    Ok(s) => s,
+                    Err(e) => return Ok(Flow::Api(e)),
+                };
                 let name = employee_name(tx, tenant_id, s.employee_id).await?;
                 let payload = json!({
                     "event": "tenko_interrupted",
@@ -2514,7 +2672,6 @@ async fn resume_handler(
         )
         .into_response();
     };
-    let at = now(&state);
     run(
         state,
         tenant_id,
@@ -2526,21 +2683,21 @@ async fn resume_handler(
                 let Some(cur) = fetch(tx, tenant_id, id).await? else {
                     return Ok(StatusCode::NOT_FOUND.into());
                 };
-                if cur.status != "interrupted" {
+                // 再開できるのは中断したまま、まだ運行管理者が再開していない点呼 (再開済みの点呼をもう一度は 400)
+                if cur.status != "interrupted" || manager_resumed(&cur) {
                     return Ok(StatusCode::BAD_REQUEST.into());
                 }
-                // 体温・血圧の許容外で中断した自動点呼は、中断した時点 (自己申告の段) から**自動点呼のまま**続ける (遠隔点呼へは
-                // 切り替えない。切り替えはキオスクの「遠隔点呼へ移行」= escalate-remote。ユーザー決定 2026-12-14。Refs alc-app#676)
-                let to = if interrupted_for_vitals(&cur).is_some() {
-                    "self_declaration_pending"
-                } else {
-                    resume_to(&cur)
-                };
+                // 再開後の段 = 子が始める段。子を始められない点呼 (IT点呼など業務前・業務後でない) は再開の記録だけで
+                // 中断のまま (席の鍵はどの点呼方法にも再開を送れる。2026-12-14 ユーザー決定)
+                let to = child_start_of(tx, &cur)
+                    .await?
+                    .map_or("interrupted", |c| c.status);
+                // 親は interrupted のまま再開の欄だけ書く。続きはキオスクが本人確認の後に作る子の点呼 (self-resume。
+                // 親の測った値を上書きしない。ユーザー決定 2026-12-15。Refs alc-app#676)
                 let s = one(
                     tx,
                     sql::RESUME,
                     &[
-                        (&to, Type::TEXT),
                         (&body.reason, Type::TEXT),
                         (&by, Type::UUID),
                         (&by_name, Type::TEXT),
@@ -2549,12 +2706,11 @@ async fn resume_handler(
                     ],
                 )
                 .await?;
-                // 再開先がアルコールの段の前で、測定が有効時間を過ぎていれば体温・血圧の測り直しから
-                let s = back_to_medical_if_expired(tx, s, at).await?;
-                // 再開のたびに 1 行 (書けなければ再開ごと戻す)
+                // 再開のたびに 1 行 (書けなければ再開ごと戻す)。再開後の段は子が始める段
                 insert_resume_event(
                     tx,
                     &s,
+                    to,
                     ResumeEvent {
                         kind: "manager",
                         reason: &body.reason,
@@ -2610,10 +2766,12 @@ struct ResumeEvent<'a> {
     identity_method: Option<&'a str>,
 }
 
-/// 再開を 1 行記録する。`resume_to` は応答で返すセッションの status (有効時間切れで `medical_pending` へ戻した後の値)
+/// 再開を 1 行記録する (点呼 `s` に付ける)。`resume_to` は再開後の段 (運行管理者の再開は子が始める段、子を作った
+/// 自己再開は子の status、遠隔点呼への移行は応答の status。どれも有効時間切れで `medical_pending` へ戻した後の値)
 async fn insert_resume_event(
     tx: &TenantTx<'_>,
     s: &TenkoSession,
+    resume_to: &str,
     e: ResumeEvent<'_>,
 ) -> Result<(), tokio_postgres::Error> {
     tx.execute_typed(
@@ -2626,19 +2784,21 @@ async fn insert_resume_event(
             (&e.by, Type::UUID),
             (&e.by_name, Type::TEXT),
             (&e.identity_method, Type::TEXT),
-            (&s.status, Type::TEXT),
+            (&resume_to, Type::TEXT),
         ],
     )
     .await?;
     Ok(())
 }
 
-/// キオスクの本人確認つきの再開。再開のたびに `tenko_resume_events` へ 1 行 (kind = `self`)
+/// キオスクの本人確認つきの再開 = 中断した点呼 (親 = `{id}`) に結ぶ子の点呼を作る (alc-migrations 259。ユーザー決定
+/// 2026-12-15。Refs alc-app#676)。運行管理者が再開した親だけ受け、子は中断した段 ([`child_start`]) から始める。
+/// 親の点呼・測定は変えない。本人確認は子で取り直す。親に `tenko_resume_events` を 1 行 (kind = `self`、resume_to = 子の status)。
+/// 応答は子の点呼 ([`ChildSession`])
 async fn self_resume_handler(
     State(state): State<AppState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
     Extension(dev): Extension<DeviceDevSlot>,
-    user: Option<Extension<AuthUser>>,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
     Json(body): Json<Resume>,
@@ -2660,8 +2820,6 @@ async fn self_resume_handler(
         )
         .into_response();
     };
-    // キオスク (端末の鍵 = AuthUser 無し) からは NULL のまま (承認した管理者の列なので埋めると嘘になる)
-    let by = user.map(|Extension(u)| u.user_id);
     let at = now(&state);
     run(
         state,
@@ -2674,11 +2832,15 @@ async fn self_resume_handler(
                 let Some(cur) = fetch(tx, tenant_id, id).await? else {
                     return Ok(Flow::Api(not_found("session_not_found")));
                 };
-                if is_terminal(&cur.status) {
-                    return Ok(Flow::Api(bad_request(
+                let not_resumable = || {
+                    Flow::Api(bad_request(
                         "session_not_resumable",
                         "この点呼は再開できません。新しく点呼をやり直してください",
-                    )));
+                    ))
+                };
+                // 続きを作れるのは中断したままの点呼だけ (古い作りで段へ戻した点呼・終わった点呼は受けない)
+                if cur.status != "interrupted" {
+                    return Ok(not_resumable());
                 }
                 // 照合で決まった人が点呼の乗務員でなければ再開させない
                 if identity.employee_id != cur.employee_id {
@@ -2690,29 +2852,79 @@ async fn self_resume_handler(
                         })),
                     )));
                 }
-                // 続きから再開できるのは、運行管理者が再開した点呼 (業務前 十二: 判定に至った内容を確かめて再開) を、
-                // 運転者がまだ本人確認して続けていないときだけ。運転者が自分で止めた点呼は途中から続けさせず、
-                // 最初からやり直させる (2025/10/6 FAQ)。管理者の再開は `resumed_by_name` を必ず埋める
-                if cur.resumed_by_name.is_none() || cur.resume_identity_method.is_some() {
+                // 続きから再開できるのは、運行管理者が再開した点呼 (業務前 十二: 判定に至った内容を確かめて再開) だけ。
+                // 運転者が自分で止めた点呼は途中から続けさせず、最初からやり直させる (2025/10/6 FAQ)。
+                // 管理者の再開は `resumed_by_name` を必ず埋める
+                if !manager_resumed(&cur) {
                     return Ok(Flow::Api(bad_request(
                         "manager_resume_required",
                         "運行管理者が再開した点呼だけ続きから再開できます。新しく点呼をやり直してください",
                     )));
                 }
-                // 再開の時刻・理由・管理者は上書きしない
+                // 親 1 件に子は 1 件 (既に続きがあれば受けない。行は FOR UPDATE で押さえているので並んでも 1 件)
+                let family = tx
+                    .query_typed_one(sql::FAMILY, &[(&id, Type::UUID), (&tenant_id, Type::UUID)])
+                    .await?;
+                let child: Option<Uuid> = family.get(1);
+                if child.is_some() {
+                    return Ok(not_resumable());
+                }
+                let Some(start) = child_start_of(tx, &cur).await? else {
+                    return Ok(not_resumable());
+                };
+                // 子の測定: アルコールの後の段は親の測定をそのまま指す。前の段は新しい測定 (測り直しても親の値を変えない)
+                let measurement_id = match (start.share_measurement, cur.measurement_id) {
+                    (true, Some(mid)) => mid,
+                    _ => {
+                        let mid: Uuid = tx
+                            .query_typed_one(
+                                sql::START_MEASUREMENT,
+                                &[
+                                    (&tenant_id, Type::UUID),
+                                    (&cur.employee_id, Type::UUID),
+                                    (&device_id, Type::TEXT),
+                                ],
+                            )
+                            .await?
+                            .get(0);
+                        if let (true, Some(parent_mid)) = (start.copy_vitals, cur.measurement_id) {
+                            tx.execute_typed(
+                                sql::COPY_VITALS,
+                                &[
+                                    (&mid, Type::UUID),
+                                    (&parent_mid, Type::UUID),
+                                    (&tenant_id, Type::UUID),
+                                ],
+                            )
+                            .await?;
+                        }
+                        mid
+                    }
+                };
                 let s = one(
                     tx,
-                    sql::SELF_RESUME,
+                    sql::CREATE_CHILD,
                     &[
-                        (&reason, Type::TEXT),
-                        (&by, Type::UUID),
+                        (&start.status, Type::TEXT),
+                        (&face_photo_url, Type::TEXT),
                         (&identity.method, Type::TEXT),
+                        (&measurement_id, Type::UUID),
+                        (&start.keep_declaration, Type::BOOL),
+                        (&start.keep_inspection, Type::BOOL),
+                        (&start.keep_carrying, Type::BOOL),
                         (&id, Type::UUID),
                         (&tenant_id, Type::UUID),
                     ],
                 )
                 .await?;
-                // 本人確認の記録 (照合した端末・時刻・方法・顔写真。自己点検表 ト①)
+                if start.keep_carrying {
+                    tx.execute_typed(
+                        sql::COPY_CARRYING_CHECKS,
+                        &[(&s.id, Type::UUID), (&id, Type::UUID)],
+                    )
+                    .await?;
+                }
+                // 本人確認の記録 (照合した端末・時刻・方法・顔写真。自己点検表 ト①)。子の点呼に付ける
                 insert_identity_event(
                     tx,
                     &s,
@@ -2722,13 +2934,13 @@ async fn self_resume_handler(
                     &face_photo_url,
                 )
                 .await?;
-                // 測定が有効時間を過ぎていれば体温・血圧の測り直しから
+                // 写した測定が有効時間を過ぎていれば体温・血圧の測り直しから
                 let s = back_to_medical_if_expired(tx, s, at).await?;
-                // 再開のたびに 1 行 (書けなければ再開ごと戻す)。本人確認は上の tenko_identity_events にも残るが、
-                // こちらは再開という出来事の記録として方法を写す (重ね書きは意図どおり)
+                // 再開のたびに 1 行 (書けなければ再開ごと戻す)。中断した親に付け、再開後の段は子の status
                 insert_resume_event(
                     tx,
-                    &s,
+                    &cur,
+                    &s.status,
                     ResumeEvent {
                         kind: "self",
                         reason: &reason,
@@ -2738,7 +2950,10 @@ async fn self_resume_handler(
                     },
                 )
                 .await?;
-                Ok(Flow::Session(Box::new(s), None))
+                Ok(Flow::Child(Box::new(ChildSession {
+                    session: s,
+                    parent_session_id: id,
+                })))
             })
         },
     )
@@ -3049,6 +3264,116 @@ mod tests {
         for s in ["identity_verified", "medical_pending", "unexpected"] {
             assert!(!is_terminal(s));
         }
+    }
+
+    #[test]
+    fn manager_resumed_until_the_kiosk_continues() {
+        let mut s = super::super::record::tests::sample_session();
+        assert!(!manager_resumed(&s));
+        s.resumed_by_name = Some("運行 太郎".into());
+        assert!(manager_resumed(&s));
+        // 子の点呼 (親の再開の欄と本人確認の方法を写した) がまた中断した
+        s.resume_identity_method = Some("vein".into());
+        assert!(!manager_resumed(&s));
+    }
+
+    #[test]
+    fn child_start_by_interrupted_stage() {
+        let mut p = super::super::record::tests::sample_session();
+        let at = p.started_at;
+        p.status = "interrupted".into();
+        p.tenko_type = "pre_operation".into();
+        p.tenko_method = AUTO.into();
+        p.alcohol_result = None;
+        let st = |p: &TenkoSession, items: bool| child_start(p, items).map(|c| c.status);
+        // 体温が未測定 → 測り直し (写すものなし・新しい測定)
+        assert_eq!(
+            child_start(&p, true),
+            Some(ChildStart {
+                status: "medical_pending",
+                keep_declaration: false,
+                keep_inspection: false,
+                keep_carrying: false,
+                copy_vitals: false,
+                share_measurement: false,
+            })
+        );
+        // 体温・血圧の許容外で中断 → 測り直し
+        p.medical_measured_at = at;
+        p.safety_judgment = Some(json!({ "status": "fail", "failed_items": ["systolic"] }));
+        assert_eq!(st(&p, true), Some("medical_pending"));
+        // 自己申告の NG で中断 → 自己申告から (体温・血圧は写す)
+        p.self_declaration = Some(json!({ "illness": true }));
+        p.safety_judgment = Some(json!({ "status": "fail", "failed_items": ["illness"] }));
+        let c = child_start(&p, true).unwrap();
+        assert_eq!(
+            (c.status, c.copy_vitals, c.keep_declaration),
+            ("self_declaration_pending", true, false)
+        );
+        // 自己申告の段の手前で手動の中断 (判定なし)
+        p.self_declaration = None;
+        p.safety_judgment = None;
+        assert_eq!(st(&p, true), Some("self_declaration_pending"));
+        // 日常点検の段 → 自己申告と判定を写す
+        p.self_declaration = Some(json!({ "illness": false }));
+        p.safety_judgment = Some(json!({ "status": "pass", "failed_items": [] }));
+        let c = child_start(&p, true).unwrap();
+        assert_eq!(
+            (c.status, c.keep_declaration, c.keep_inspection),
+            ("daily_inspection_pending", true, false)
+        );
+        // 携行品の段 (マスタがあるときだけ)。無ければアルコールの段
+        p.daily_inspection = Some(json!({ "brakes": "ok" }));
+        let c = child_start(&p, true).unwrap();
+        assert_eq!(
+            (c.status, c.keep_inspection, c.keep_carrying),
+            ("carrying_items_pending", true, false)
+        );
+        let c = child_start(&p, false).unwrap();
+        assert_eq!(
+            (
+                c.status,
+                c.keep_carrying,
+                c.copy_vitals,
+                c.share_measurement
+            ),
+            ("identity_verified", true, true, false)
+        );
+        // 指示の確認の段 → 親の測定をそのまま指す
+        p.carrying_items_checked = Some(json!([]));
+        p.alcohol_result = Some("normal".into());
+        let c = child_start(&p, true).unwrap();
+        assert_eq!(
+            (c.status, c.copy_vitals, c.share_measurement),
+            ("instruction_pending", false, true)
+        );
+        // 最後の段まで済んでいる
+        p.instruction_confirmed_at = at;
+        assert_eq!(child_start(&p, true), None);
+        // 業務後: アルコールの前と後
+        p.tenko_type = "post_operation".into();
+        assert_eq!(
+            child_start(&p, true),
+            Some(ChildStart {
+                status: "report_pending",
+                keep_declaration: false,
+                keep_inspection: false,
+                keep_carrying: false,
+                copy_vitals: false,
+                share_measurement: true,
+            })
+        );
+        p.alcohol_result = None;
+        let c = child_start(&p, true).unwrap();
+        assert_eq!(
+            (c.status, c.share_measurement),
+            ("identity_verified", false)
+        );
+        p.report_submitted_at = at;
+        assert_eq!(child_start(&p, true), None);
+        // 業務前・業務後でない
+        p.tenko_type = "normal".into();
+        assert_eq!(child_start(&p, true), None);
     }
 
     #[test]
