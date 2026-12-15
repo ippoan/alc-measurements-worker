@@ -6037,25 +6037,17 @@ async fn vitals_interrupt_driver_escalates_remote() {
     assert!(events(&app).is_empty());
 }
 
-/// 企業オプション「自動で遠隔点呼へ」(`tenko_settings.vitals_auto_remote`) が on のテナントは、体温・血圧が許容幅外の自動点呼を
+/// 企業設定 `tenko_settings.vitals_out_of_range_action` が `auto_remote` のテナントは、体温・血圧が許容幅外の自動点呼を
 /// 中断せず、医療の段でそのまま遠隔点呼へ切り替えて `tenko_escalated` を渡す (両方外れていれば血圧の語)。平時の範囲なら今どおり。
-/// off (行が無い・false) のテナントは中断
+/// 行が無い・`interrupt` のテナントは中断
 #[tokio::test]
 async fn vitals_auto_remote_option_escalates_at_medical() {
     let app = app().await;
     let t = tenant().await;
     let emp = employee(t, "直行 一郎").await;
     baseline(t, emp).await;
-    let set = |on: bool| async move {
-        admin()
-            .await
-            .execute(
-                "INSERT INTO alc_api.tenko_settings (tenant_id, vitals_auto_remote) VALUES ($1, $2) \
-                 ON CONFLICT (tenant_id) DO UPDATE SET vitals_auto_remote = EXCLUDED.vitals_auto_remote",
-                &[&t, &on],
-            )
-            .await
-            .unwrap();
+    let set = |action: &'static str| async move {
+        set_vitals_action(t, action).await;
     };
     let medical = |id: Uuid, body: Value| {
         let app = &app;
@@ -6080,13 +6072,13 @@ async fn vitals_auto_remote_option_escalates_at_medical() {
     };
     let new_session = || sess(t, emp, "pre_operation", "自動点呼", "medical_pending", &[]);
 
-    // 行が無いテナントは中断 (既定 off)
+    // 行が無いテナントは中断 (既定 interrupt)
     let id = new_session().await;
     let body = json!({ "temperature": 37.1, "systolic": 120, "diastolic": 80 });
     assert_eq!(medical(id, body).await["status"], "interrupted");
     events(&app);
 
-    set(true).await;
+    set("auto_remote").await;
     // 体温だけ外れる → 中断せず遠隔点呼へ (体温の語)
     let id = new_session().await;
     let body = json!({ "temperature": 37.1, "systolic": 120, "diastolic": 80 });
@@ -6153,11 +6145,68 @@ async fn vitals_auto_remote_option_escalates_at_medical() {
     );
     assert!(events(&app).is_empty());
 
-    // false に戻せば中断
-    set(false).await;
+    // interrupt に戻せば中断
+    set("interrupt").await;
     let id = new_session().await;
     let body = json!({ "temperature": 37.1, "systolic": 120, "diastolic": 80 });
     assert_eq!(medical(id, body).await["status"], "interrupted");
+}
+
+/// 企業設定 `tenko_settings.vitals_out_of_range_action` を入れる (行が無ければ作る)
+async fn set_vitals_action(t: Uuid, action: &str) {
+    admin()
+        .await
+        .execute(
+            "INSERT INTO alc_api.tenko_settings (tenant_id, vitals_out_of_range_action) VALUES ($1, $2) \
+             ON CONFLICT (tenant_id) DO UPDATE SET vitals_out_of_range_action = EXCLUDED.vitals_out_of_range_action",
+            &[&t, &action],
+        )
+        .await
+        .unwrap();
+}
+
+/// 企業設定が `cancel` のテナントも、サーバーでは `interrupt` と同じ中断 (自動点呼のまま `interrupted`・記録なしで
+/// `tenko_interrupted` に理由の語)。違いはキオスクの画面だけで、別の中止の流れは作らない
+#[tokio::test]
+async fn vitals_cancel_option_interrupts_like_interrupt() {
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "中止 一郎").await;
+    baseline(t, emp).await;
+    set_vitals_action(t, "cancel").await;
+    let id = sess(t, emp, "pre_operation", "自動点呼", "medical_pending", &[]).await;
+    let m: Value = send(
+        &app,
+        "PUT",
+        &format!("/api/tenko/sessions/{id}/medical"),
+        t,
+        Some(json!({ "temperature": 37.1, "systolic": 120, "diastolic": 80 })),
+    )
+    .await
+    .json();
+    assert_eq!(
+        (
+            m["status"].clone(),
+            m["tenko_method"].clone(),
+            m["remote_escalation_reason"].clone()
+        ),
+        (json!("interrupted"), json!("自動点呼"), Value::Null)
+    );
+    assert!(m["interrupted_at"].is_string());
+    assert_eq!(m["escalated_to_remote_at"], Value::Null);
+    let ev = events(&app);
+    assert_eq!(
+        (
+            ev.len(),
+            ev[0].0.as_str(),
+            ev[0].1["data"]["reason"].clone()
+        ),
+        (
+            1,
+            "tenko_interrupted",
+            json!("体温が平時の値の許容幅を超えている")
+        )
+    );
 }
 
 /// 許容外で中断した点呼は運転者の自己再開 (`self-resume`) では続けられず (運行管理者の再開が先: `manager_resume_required`)、

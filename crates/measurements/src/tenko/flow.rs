@@ -25,9 +25,10 @@
 //!   **中断する** (安全判定の中断と同じ書き方・`tenko_interrupted`。dev 端末でも)。中断の後はキオスクが 2 択を出す:
 //!   「遠隔点呼へ移行」= `PUT …/escalate-remote` で同じ transaction のうちに自己申告の段へ戻して遠隔点呼へ切り替え、
 //!   `tenko_escalated` を渡す (再開の記録も 1 行) / 「中断」= 運行管理者の再開 (`resume`) を待ち、**自動点呼のまま**の子の点呼で
-//!   体温・血圧の測り直しから (また許容外なら中断)。遠隔点呼へ移行した後の安全判定は体温・血圧では中断しない。企業オプション「自動で遠隔点呼へ」
-//!   (`tenko_settings.vitals_auto_remote`、alc-migrations 258。行が無ければ false) が true のテナントは中断せず、医療の段で
-//!   そのまま遠隔点呼へ切り替えて `tenko_escalated` を渡す (ユーザー決定 2026-12-14。Refs alc-app#676)。
+//!   体温・血圧の測り直しから (また許容外なら中断)。遠隔点呼へ移行した後の安全判定は体温・血圧では中断しない。企業設定
+//!   `tenko_settings.vitals_out_of_range_action` (alc-migrations 260。[`VitalsOutOfRangeAction`]。行が無ければ `interrupt`) が
+//!   `auto_remote` のテナントは中断せず、医療の段でそのまま遠隔点呼へ切り替えて `tenko_escalated` を渡す (ユーザー決定 2026-12-14)。
+//!   `interrupt` と `cancel` はサーバーでは同じ中断 (違いはキオスクの画面だけ。ユーザー決定 2026-12-15。Refs alc-app#676)。
 //!   `GET /tenko/sessions/{id}` は業務前の `medical_pending` のときだけ、結ぶ予定の血圧 `stand_bp` ([`StandBpPreview`] か null) と
 //!   体温の基準値 `temperature_baseline` ([`TemperatureBaseline`] か null) を足して返す
 //! - 有効時間は体温と血圧で別 (alc-migrations 222): 体温は `measurement_validity_minutes` (分、既定 30)、血圧は
@@ -622,9 +623,9 @@ pub mod sql {
         RETURNING_SESSION
     );
 
-    /// 企業オプション「自動で遠隔点呼へ」(alc-migrations 258)。$1 tenant_id → 行が無ければ 0 行 (= false)
-    pub const VITALS_AUTO_REMOTE: &str =
-        "SELECT vitals_auto_remote FROM alc_api.tenko_settings WHERE tenant_id = $1";
+    /// 企業設定「許容幅外のときの動き」(alc-migrations 260)。$1 tenant_id → 行が無ければ 0 行 (= `interrupt`)
+    pub const VITALS_OUT_OF_RANGE_ACTION: &str =
+        "SELECT vitals_out_of_range_action FROM alc_api.tenko_settings WHERE tenant_id = $1";
 
     /// 体温・血圧の許容外で中断した点呼を、乗務員の「遠隔点呼へ移行」で自己申告の段へ戻す (続けて [`ESCALATE`])。
     /// $1 id / $2 tenant_id
@@ -1841,11 +1842,13 @@ async fn medical_handler(
                 // ユーザー決定 2026-12-14。Refs ippoan/alc-app#676)。中断は測定台の血圧が無い切り替えより先に見る
                 let bl = health_baseline(tx, tenant_id, cur.employee_id).await?;
                 let (bp_off, temp_off) = vitals_off(bl.as_ref(), bp.0, bp.1, body.temperature);
-                // 企業オプション「自動で遠隔点呼へ」が on のテナントは中断せず遠隔点呼へ直行する (#987 の元の動き。両方外れて
-                // いれば血圧の語。Refs alc-app#676)
+                // 企業設定が `auto_remote` のテナントは中断せず遠隔点呼へ直行する (#987 の元の動き。両方外れて
+                // いれば血圧の語)。`interrupt` と `cancel` はどちらも中断 (違いは画面だけ。Refs alc-app#676)
                 let auto = cur.tenko_method == AUTO;
                 let off = auto && (bp_off || temp_off);
-                let auto_remote = off && vitals_auto_remote(tx, tenant_id).await?;
+                let auto_remote = off
+                    && vitals_out_of_range_action(tx, tenant_id).await?
+                        == VitalsOutOfRangeAction::AutoRemote;
                 let interrupt = off && !auto_remote;
                 let escalate = if auto_remote {
                     Some(if bp_off {
@@ -1940,12 +1943,39 @@ async fn medical_handler(
     .await
 }
 
-/// 企業オプション「自動で遠隔点呼へ」([`sql::VITALS_AUTO_REMOTE`]。行が無ければ false)
-async fn vitals_auto_remote(tx: &TenantTx<'_>, tenant_id: Uuid) -> Result<bool, Error> {
+/// 企業設定 `tenko_settings.vitals_out_of_range_action` (alc-migrations 260) の 3 値。体温・血圧が許容幅外の自動点呼の動き
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VitalsOutOfRangeAction {
+    /// 中断し、キオスクが「遠隔点呼へ移行」と「中断」を出す (既定)
+    Interrupt,
+    /// 中断せず遠隔点呼へ直行する
+    AutoRemote,
+    /// 選ばせず中断で終える。サーバーの記録は [`Self::Interrupt`] と同じ (違いは画面だけ)
+    Cancel,
+}
+
+impl VitalsOutOfRangeAction {
+    /// 列の値から。CHECK で 3 値に限るが、知らない値は既定の中断に倒す
+    pub fn from_db(v: &str) -> Self {
+        match v {
+            "auto_remote" => Self::AutoRemote,
+            "cancel" => Self::Cancel,
+            _ => Self::Interrupt,
+        }
+    }
+}
+
+/// 企業設定「許容幅外のときの動き」([`sql::VITALS_OUT_OF_RANGE_ACTION`]。行が無ければ `interrupt`)
+async fn vitals_out_of_range_action(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+) -> Result<VitalsOutOfRangeAction, Error> {
     Ok(tx
-        .query_typed_opt(sql::VITALS_AUTO_REMOTE, &[(&tenant_id, Type::UUID)])
+        .query_typed_opt(sql::VITALS_OUT_OF_RANGE_ACTION, &[(&tenant_id, Type::UUID)])
         .await?
-        .is_some_and(|r| r.get::<_, bool>(0)))
+        .map_or(VitalsOutOfRangeAction::Interrupt, |r| {
+            VitalsOutOfRangeAction::from_db(r.get::<_, &str>(0))
+        }))
 }
 
 /// 安全判定で中断する (status = interrupted・`interrupted_at`・判定を書き、点呼の記録を作って閉じる)。webhook
