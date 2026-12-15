@@ -144,14 +144,14 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
   (`sql::LATEST_BP`。測定台の測定) が血圧の有効時間内なら点呼の測定に写し (血圧の時刻は `bp_measured_at`)、差と安全判定に使う。
   無い・過ぎた自動点呼は `ESCALATE` で遠隔点呼として続ける (`STAND_BP_MISSING_REASON`)。dev 端末と自動点呼でない点呼は切り替えない。
   結んだ血圧 (本文の値を含む) か本文の体温が基準値 (`employee_health_baselines`。行が無ければ見ない) の許容幅を超えた自動点呼は、
-  企業オプション `tenko_settings.vitals_auto_remote` (alc-migrations 258。行なし = false) で分かれる。理由の語は `BP_OVER_TOLERANCE_REASON`・
+  企業設定 `tenko_settings.vitals_out_of_range_action` (alc-migrations 260。行なし = `interrupt`。旧列 `vitals_auto_remote` は読まない) で分かれる。理由の語は `BP_OVER_TOLERANCE_REASON`・
   `TEMPERATURE_OVER_TOLERANCE_REASON` (両方なら血圧の語。`vitals_reason`。キオスクが完全一致で見る。変えない)。判定は `tenko::flow::vitals_off`
   = 安全判定と同じ `vital_diff`、端ちょうどは超えていない。**どちらも dev 端末でも同じ** (デモで基準値を変えて見せる)。
-  - false (既定): 医療の段で**中断** (`interrupt_by_judgment`。安全判定の `failed_items` に体温・血圧の項目、webhook `tenko_interrupted` に `data.reason`)。
+  - `interrupt` (既定) と `cancel`: 医療の段で**中断** (`cancel` もサーバーでは同じ記録。違いはキオスクが 2 択と再開を出さないことだけ) (`interrupt_by_judgment`。安全判定の `failed_items` に体温・血圧の項目、webhook `tenko_interrupted` に `data.reason`)。
     キオスクは「遠隔点呼へ移行」か「中断」を選ぶ。移行は既存の `PUT …/escalate-remote` が受け (`interrupted_for_vitals`。本文の理由は使わず
     中断の理由の語)、同じ transaction で `self_declaration_pending` へ戻して `ESCALATE`・`tenko_escalated`・`tenko_resume_events` に kind `self` の 1 行
     (`escalate_from_vitals_interrupt`)。中断を選べば運行管理者の `resume` で**自動点呼のまま** `self_declaration_pending` から続ける。
-  - true: 中断せず `ESCALATE` で遠隔点呼へ直行する。
+  - `auto_remote`: 中断せず `ESCALATE` で遠隔点呼へ直行する。
   許容外の切り替えは webhook `tenko_escalated` (`data`: session_id・employee_id・employee_name・tenko_type・
   reason・測った systolic/diastolic/temperature (無ければ省く)・baseline_systolic/diastolic/temperature。受け手は alc-tenko-worker) を渡す
   (測定台の血圧が無い切り替えは渡さない)。許容外の語で切り替えた点呼と、許容外の中断から運行管理者の再開で戻った点呼 (`resumed_after_vitals`) は、
@@ -162,6 +162,6 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
   `PUT …/medical` と同じ引き) と体温の基準値 `temperature_baseline` (`{"baseline","tolerance"}` か null) を足す。それ以外の status・種類・他の口では欄を出さない (`TenkoSession` には足さない。応答型 `SessionWithStandBp` で包む。Refs ippoan/alc-app#987)。
 - 点呼の webhook は送らない: `PendingFire` を応答の extension に入れ、`src/lib.rs` が `wait_until` で alc-tenko-worker の
   `/internal/webhooks/fire` へ渡す (Service Binding `ALC_TENKO`。本番 `alc-tenko`・staging `alc-tenko-staging`)。dev の要求は渡さない。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 63・api_db 15・files_db 21・normal_tenko_db 30・alert_db 33・deferred_tenko_db 14・bp_db 14・report_db 17・bp_settings_db 22・upload_db 2・tenko_flow_db 41) はテストを足したら上げる。
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 63・api_db 15・files_db 21・normal_tenko_db 30・alert_db 33・deferred_tenko_db 14・bp_db 14・report_db 17・bp_settings_db 22・upload_db 2・tenko_flow_db 44) はテストを足したら上げる。
 - public repo: ホスト名・account ID・tenant UUID・Hyperdrive の設定の ID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-trouble-worker と同じ rev)。
