@@ -4,7 +4,8 @@
 測定の口を移す先で、path・method・JSON の形・status は rust と同じ (運行者端末・管理画面がそのまま使う)。いまの口は
 `/api/measurements` の 5 本 (`crates/measurements/src/measurements.rs`): `POST /start`・`PUT /{id}`・`POST`・`GET`・`GET /{id}`、
 と顔写真・動画の 2 本 (`files.rs`): `GET /{id}/face-photo`・`GET /{id}/video` (R2 `MEASUREMENTS_R2` から読む。同じ `files.rs` に
-業務後の運行報告の音声 `GET /api/tenko/sessions/{id}/report-audio/{kind}` (`vehicle_road`/`driver_alternation`。他は 404) もある)、
+業務後の運行報告の音声 `GET /api/tenko/sessions/{id}/report-audio/{kind}` (`vehicle_road`/`driver_alternation`。他は 404) と、
+認証の履歴の 1 行の顔写真 `GET /api/auth-log/{vein|face}/{id}/photo` (`vein_match_events`/`face_auth_events` の `photo_url`。他の method は 404。dev の軸では絞らない) もある)、
 upload の 3 本 (`upload.rs`): `POST /api/upload/{face-photo,blow-video,report-audio}` (R2 に置く。Refs ippoan/rust-alc-api#680)。
 印 `record_as_tenko` 付きの完了の保存は、同じ transaction で点呼セッションと点呼記録を作る (`tenko/normal.rs`。電子車検証の照合は `carins.rs`)。
 点呼のセッションの口 `/api/tenko/sessions*` (自動点呼・遠隔点呼の段・判定。`tenko/`) もここ (ippoan/alc-tenko-worker から移した。Refs ippoan/rust-alc-api#680)。
@@ -168,6 +169,6 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
   `PUT …/medical` と同じ引き) と体温の基準値 `temperature_baseline` (`{"baseline","tolerance"}` か null) を足す。それ以外の status・種類・他の口では欄を出さない (`TenkoSession` には足さない。応答型 `SessionWithStandBp` で包む。Refs ippoan/alc-app#987)。
 - 点呼の webhook は送らない: `PendingFire` を応答の extension に入れ、`src/lib.rs` が `wait_until` で alc-tenko-worker の
   `/internal/webhooks/fire` へ渡す (Service Binding `ALC_TENKO`。本番 `alc-tenko`・staging `alc-tenko-staging`)。dev の要求は渡さない。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 67・api_db 16・files_db 21・normal_tenko_db 30・alert_db 33・deferred_tenko_db 14・bp_db 14・report_db 17・bp_settings_db 22・upload_db 2・tenko_flow_db 48) はテストを足したら上げる。
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 68・api_db 16・files_db 22・normal_tenko_db 30・alert_db 33・deferred_tenko_db 14・bp_db 14・report_db 17・bp_settings_db 22・upload_db 2・tenko_flow_db 48) はテストを足したら上げる。
 - public repo: ホスト名・account ID・tenant UUID・Hyperdrive の設定の ID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-trouble-worker と同じ rev)。

@@ -512,6 +512,102 @@ async fn report_audio() {
     );
 }
 
+/// 認証の履歴の 1 行の顔写真 (`GET /api/auth-log/{vein|face}/{id}/photo`。Refs yhonda-ohishi-alc/alc-app#676):
+/// 写真あり → 200 (image/jpeg・R2 のバイト列)・写真なし / 行なし / 別の tenant / 知らない method → 404・
+/// DB に届かない → 500・R2 の binding 無し → 503
+#[tokio::test]
+async fn auth_log_photo() {
+    let other = tenant().await;
+    let tenant = tenant().await;
+    let (vein_key, face_key) = (FACE.key(tenant), FACE.key(tenant));
+    let (vein, vein_none, face, face_none) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    admin()
+        .await
+        .batch_execute(&format!(
+            "INSERT INTO alc_api.vein_match_events (id, tenant_id, device_id, mode, result, captured_at, photo_url) VALUES \
+             ('{vein}', '{tenant}', 'dev-1', 'identify', 'IDENTIFIED', now(), 'r2://alc-media/{vein_key}'), \
+             ('{vein_none}', '{tenant}', 'dev-1', 'identify', 'NOMATCH', now(), NULL); \
+             INSERT INTO alc_api.face_auth_events (id, tenant_id, kind, result, captured_at, photo_url) VALUES \
+             ('{face}', '{tenant}', 'auth', 'nomatch', now(), 'r2://alc-media/{face_key}'), \
+             ('{face_none}', '{tenant}', 'auth', 'match', now(), NULL);"
+        ))
+        .await
+        .unwrap();
+    let uri = |method: &str, id: Uuid| format!("/api/auth-log/{method}/{id}/photo");
+
+    let store = std::sync::Arc::new(MockStore::default());
+    for (key, bytes) in [(&vein_key, BYTES), (&face_key, &b"face"[..])] {
+        store
+            .objects
+            .lock()
+            .unwrap()
+            .insert(key.clone(), bytes.to_vec());
+    }
+    let app = build_with(rt_client().await, Some(shared(&store)));
+    for (method, id, body) in [("vein", vein, BYTES), ("face", face, &b"face"[..])] {
+        let res = call(&app, "GET", &uri(method, id), Some(tenant), None).await;
+        assert_eq!(res.status, 200);
+        assert_eq!(res.headers["content-type"], "image/jpeg");
+        assert_eq!(res.headers["cache-control"], "private, max-age=3600");
+        assert_eq!(res.body, body);
+    }
+    assert_eq!(store.gets(), [vein_key.clone(), face_key.clone()]);
+    // 写真なし・行なし・表違い (vein の id を face で引く)・知らない method
+    for (method, id) in [
+        ("vein", vein_none),
+        ("face", face_none),
+        ("vein", Uuid::new_v4()),
+        ("face", Uuid::new_v4()),
+        ("face", vein),
+        ("vein", face),
+        ("fingerprint", vein),
+        ("vein_match_events", vein),
+    ] {
+        assert_eq!(
+            call(&app, "GET", &uri(method, id), Some(tenant), None)
+                .await
+                .status,
+            404
+        );
+    }
+    // 別の tenant からは見えない
+    for (method, id) in [("vein", vein), ("face", face)] {
+        assert_eq!(
+            call(&app, "GET", &uri(method, id), Some(other), None)
+                .await
+                .status,
+            404
+        );
+    }
+    assert_eq!(store.gets().len(), 2);
+
+    let broken = build_with(broken_client().await, Some(shared(&store)));
+    assert_eq!(
+        call(&broken, "GET", &uri("vein", vein), Some(tenant), None)
+            .await
+            .status,
+        500
+    );
+    assert!(broken.logs()[0].starts_with("measurements: auth-log-photo failed: db ("));
+
+    let no_store = build_with(rt_client().await, None);
+    assert_eq!(
+        call(&no_store, "GET", &uri("face", face), Some(tenant), None)
+            .await
+            .status,
+        503
+    );
+    assert_eq!(
+        no_store.logs(),
+        ["measurements: auth-log-photo failed: storage (unconfigured)"]
+    );
+}
+
 // ---- 遠隔点呼・IT点呼の通話の録画 (`/api/tenko-call-recordings/...`。Refs ippoan/alc-app#870) ----
 
 /// テストの `AppState.now` (2026-10-22T22:00:00Z) のミリ秒 = 上げたファイル名の `epoch_ms`
