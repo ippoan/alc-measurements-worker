@@ -7001,7 +7001,7 @@ async fn remote_pending_and_judged_notices() {
     let dev = [("X-Device-Dev", "1")];
 
     // 切り替えた対面点呼 (通常点呼 + 予定) も判定待ちになるが、遠隔点呼でないので着信は渡さない
-    let sch = schedule(t, emp, "pre_operation", None).await;
+    let sch = schedule(t, emp, "pre_operation", Some("安全運転")).await;
     let schedule_id = format!("'{sch}'");
     let switched = sess(
         t,
