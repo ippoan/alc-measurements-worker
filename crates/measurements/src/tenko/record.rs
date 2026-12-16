@@ -103,6 +103,9 @@ pub struct TenkoSession {
     /// 中断で終了した = 従事できないと判断した理由 (業務前 二十 タ。`close-interrupted` は必須。自動の終了は企業設定の文か
     /// 既定文。代替措置は [`Self::alternative_measure`])
     pub interrupt_close_reason: Option<String>,
+    /// 車両番号の段で乗務員が入力欄に打った値 (trim。alc-migrations 267)。登録した [`Self::vehicle_number`] は候補の車番の
+    /// ことがあるので、打った値を別に残す。`PUT …/vehicle` のたびに上書きする (打っていない登録では NULL)
+    pub vehicle_number_typed: Option<String>,
 }
 
 impl TxOutput for TenkoSession {}
@@ -126,7 +129,7 @@ pub const SESSION_COLUMNS: &str = "s.id, s.tenant_id, s.employee_id, s.schedule_
      s.manager_judgment_method, s.identity_method, s.created_at, s.updated_at, s.vehicle_number, \
      s.vehicle_number_source, s.resumed_by_name, s.alternative_measure, s.resume_identity_method, \
      m.medical_skipped, s.interrupt_closed_at, s.interrupt_closed_by_user_id, s.interrupt_closed_by_name, \
-     s.interrupt_close_reason";
+     s.interrupt_close_reason, s.vehicle_number_typed";
 
 /// セッション `s` が指す測定 `m` (無ければ値の欄は全部 NULL)
 pub const MEASUREMENT_JOIN: &str =
@@ -207,6 +210,7 @@ impl TenkoSession {
             interrupt_closed_by_user_id: r.get(60),
             interrupt_closed_by_name: r.get(61),
             interrupt_close_reason: r.get(62),
+            vehicle_number_typed: r.get(63),
         }
     }
 }
@@ -600,10 +604,14 @@ pub(crate) mod tests {
 
     #[test]
     fn session_columns_match_the_struct() {
-        // 位置で読むので、列の数と欄の数が合っていること (from_row の最後の位置 62 + 1)
-        assert_eq!(SESSION_COLUMNS.split(',').count(), 63);
+        // 位置で読むので、列の数と欄の数が合っていること (from_row の最後の位置 63 + 1)
+        assert_eq!(SESSION_COLUMNS.split(',').count(), 64);
         let json = serde_json::to_value(sample_session()).unwrap();
-        assert_eq!(json.as_object().unwrap().len(), 63);
+        assert_eq!(json.as_object().unwrap().len(), 64);
+        assert!(json
+            .as_object()
+            .unwrap()
+            .contains_key("vehicle_number_typed"));
     }
 
     pub(crate) fn sample_session() -> TenkoSession {
@@ -674,6 +682,7 @@ pub(crate) mod tests {
             interrupt_closed_by_user_id: None,
             interrupt_closed_by_name: None,
             interrupt_close_reason: None,
+            vehicle_number_typed: None,
         }
     }
 
