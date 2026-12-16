@@ -1955,8 +1955,15 @@ async fn self_resume_creates_child_from_interrupted_stage() {
     .json();
     assert_eq!(after["child_session_id"], json!(child));
     assert_eq!(after["parent_session_id"], Value::Null);
+    // 段階は子の有無と同じ根拠で動く: 子を作る前は再開済み (キオスクの続き待ち)、作った後は子で続けた親
+    assert_eq!(
+        (before["phase"].clone(), after["phase"].clone()),
+        (json!("resumed_waiting"), json!("continued"))
+    );
+    // 子の有無から決まる 2 欄 (child_session_id・phase) を子を作る前の値に戻すと、ほかは何も変わらない
     let mut a = after.clone();
     a["child_session_id"] = Value::Null;
+    a["phase"] = before["phase"].clone();
     assert_eq!(a, before);
     let parent_values = (Some(37.9), Some(170), true, true, None);
     assert_eq!(
