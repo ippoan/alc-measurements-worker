@@ -97,9 +97,11 @@ pub struct TenkoSession {
     pub interrupt_closed_at: Option<DateTime<Utc>>,
     /// 中断で終了した管理者の user_id (管理者ログインのとき。運行管理者の鍵・自動の終了は NULL)
     pub interrupt_closed_by_user_id: Option<Uuid>,
-    /// 中断で終了した運行管理者の氏名 (自動の終了は NULL)
+    /// 中断で終了した運行管理者の氏名 (業務前 二十 タ。`close-interrupted` は必須。企業設定 `cancel` の自動の終了は
+    /// その点呼の責任者 `responsible_manager_name` (自動点呼にも責任者が居る。予定が無く NULL なら NULL))
     pub interrupt_closed_by_name: Option<String>,
-    /// 中断で終了した理由 (任意。空は NULL)
+    /// 中断で終了した = 従事できないと判断した理由 (業務前 二十 タ。`close-interrupted` は必須。自動の終了は企業設定の文か
+    /// 既定文。代替措置は [`Self::alternative_measure`])
     pub interrupt_close_reason: Option<String>,
 }
 

@@ -33,7 +33,10 @@
 //!   `tenko_settings.vitals_out_of_range_action` (alc-migrations 260。[`VitalsOutOfRangeAction`]。行が無ければ `interrupt`) が
 //!   `auto_remote` のテナントは中断せず、医療の段でそのまま遠隔点呼へ切り替えて `tenko_escalated` を渡す (ユーザー決定 2026-12-14)。
 //!   `interrupt` と `cancel` はサーバーでは同じ中断で、`cancel` は中断と同時に「中断で終了」(`interrupt_closed_at`) も入れる
-//!   (運行管理者の確認待ちの枠に出さない。ユーザー決定 2026-12-15。Refs alc-app#676)。
+//!   (運行管理者の確認待ちの枠に出さない。ユーザー決定 2026-12-15。Refs alc-app#676)。そのとき業務前 二十 タの理由・代替措置
+//!   (企業設定 `vitals_cancel_reason`・`vitals_cancel_alternative_measure`。空なら既定文 [`vitals_cancel_texts`]) と終了者
+//!   (点呼の責任者) も同じ UPDATE で書く。運行管理者の「中断で終了」(`close-interrupted`) は理由・代替措置・氏名が必須で、
+//!   点呼の記録を 1 行追記する
 //!   `GET /tenko/sessions/{id}` は業務前の `medical_pending` のときだけ、結ぶ予定の血圧 `stand_bp` ([`StandBpPreview`] か null) と
 //!   体温の基準値 `temperature_baseline` ([`TemperatureBaseline`] か null) を足して返す
 //! - 有効時間は体温と血圧で別 (alc-migrations 222): 体温は `measurement_validity_minutes` (分、既定 30)、血圧は
@@ -209,11 +212,14 @@ pub struct Resume {
     pub identity_face_photo_url: Option<String>,
 }
 
-/// `POST …/close-interrupted` の本文 (alc-migrations 262)。理由・氏名とも任意 (空は NULL。画面は 1 クリックで送る)
+/// `POST …/close-interrupted` の本文 (alc-migrations 262)。従事できないと判断した理由・代替措置の内容・終えた運行管理者の
+/// 氏名は 3 つとも必須 (業務前 二十 タ。空・空白だけは無いものとして 400。画面は入力欄で受けて送る)
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct CloseInterrupted {
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default)]
+    pub alternative_measure: Option<String>,
     #[serde(default)]
     pub closed_by_name: Option<String>,
 }
@@ -615,11 +621,19 @@ pub mod sql {
     );
 
     /// $1 status / $2 判定 / $3 中断の時刻 (中断しないなら NULL) / $4 id / $5 tenant_id /
-    /// $6 中断と同時に「中断で終了」にする (企業設定 `cancel` の許容幅外。alc-migrations 262。人・理由は NULL)
+    /// $6 中断と同時に「中断で終了」にする (企業設定 `cancel` の許容幅外。alc-migrations 262) / $7 その理由 / $8 その代替措置
+    /// ($7・$8 は企業設定の文か既定文 ([`super::vitals_cancel_texts`])。$6 が false なら NULL を渡し、列は変えない)。
+    /// 業務前 二十 タの記録は、点呼の記録がこの UPDATE の戻り値から作られるので同じ文で書く (別の UPDATE にすると記録に入らない)。
+    /// ③ 中止で自動で終えた点呼の終了者は、その点呼の責任者 (`responsible_manager_name`)。自動点呼にも責任者が居る
+    /// (ユーザー決定 2026-12-16。予定の無い点呼で責任者が NULL なら NULL のまま。固定文は使わない)
     pub const UPDATE_SAFETY_JUDGMENT: &str = concatcp!(
         "WITH s AS (UPDATE alc_api.tenko_sessions SET status = $1, safety_judgment = $2, \
              interrupted_at = COALESCE($3, interrupted_at), \
-             interrupt_closed_at = CASE WHEN $6 THEN NOW() ELSE interrupt_closed_at END, updated_at = NOW() \
+             interrupt_closed_at = CASE WHEN $6 THEN NOW() ELSE interrupt_closed_at END, \
+             interrupt_close_reason = CASE WHEN $6 THEN $7 ELSE interrupt_close_reason END, \
+             alternative_measure = CASE WHEN $6 THEN $8 ELSE alternative_measure END, \
+             interrupt_closed_by_name = CASE WHEN $6 THEN responsible_manager_name ELSE interrupt_closed_by_name END, \
+             updated_at = NOW() \
          WHERE id = $4 AND tenant_id = $5",
         RETURNING_SESSION
     );
@@ -655,10 +669,12 @@ pub mod sql {
     );
 
     /// 中断した点呼を「中断で終了」にする (alc-migrations 262)。status は変えない (`interrupted` のまま)。
-    /// $1 理由 / $2 終えた管理者の user_id / $3 終えた運行管理者の氏名 / $4 id / $5 tenant_id
+    /// $1 理由 / $2 終えた管理者の user_id / $3 終えた運行管理者の氏名 / $4 id / $5 tenant_id /
+    /// $6 代替措置の内容 (業務前 二十 タ。無ければ既存の値を保つ。[`CANCEL`] と同じ)
     pub const CLOSE_INTERRUPTED: &str = concatcp!(
         "WITH s AS (UPDATE alc_api.tenko_sessions SET interrupt_closed_at = NOW(), interrupt_close_reason = $1, \
-             interrupt_closed_by_user_id = $2, interrupt_closed_by_name = $3, updated_at = NOW() \
+             interrupt_closed_by_user_id = $2, interrupt_closed_by_name = $3, \
+             alternative_measure = COALESCE($6, alternative_measure), updated_at = NOW() \
          WHERE id = $4 AND tenant_id = $5",
         RETURNING_SESSION
     );
@@ -673,9 +689,11 @@ pub mod sql {
         RETURNING_SESSION
     );
 
-    /// 企業設定「許容幅外のときの動き」(alc-migrations 260)。$1 tenant_id → 行が無ければ 0 行 (= `interrupt`)
+    /// 企業設定「許容幅外のときの動き」(alc-migrations 260) と、`cancel` で自動で中断で終了にするときの理由・代替措置
+    /// (alc-migrations 265。NULL 可)。$1 tenant_id → 行が無ければ 0 行 (= `interrupt`)
     pub const VITALS_OUT_OF_RANGE_ACTION: &str =
-        "SELECT vitals_out_of_range_action FROM alc_api.tenko_settings WHERE tenant_id = $1";
+        "SELECT vitals_out_of_range_action, vitals_cancel_reason, vitals_cancel_alternative_measure \
+         FROM alc_api.tenko_settings WHERE tenant_id = $1";
 
     /// 体温・血圧の許容外で中断した点呼を、乗務員の「遠隔点呼へ移行」で自己申告の段へ戻す (続けて [`ESCALATE`])。
     /// $1 id / $2 tenant_id
@@ -1987,13 +2005,13 @@ async fn medical_handler(
                 // いれば血圧の語)。`interrupt` と `cancel` はどちらも中断。`cancel` は中断と同時に「中断で終了」にする
                 // (運行管理者の確認待ちの枠に出さない。ユーザー決定 2026-12-15。Refs alc-app#676)
                 let off = auto && (bp_off || temp_off);
-                let action = if off {
-                    Some(vitals_out_of_range_action(tx, tenant_id).await?)
+                let settings = if off {
+                    Some(vitals_settings(tx, tenant_id).await?)
                 } else {
                     None
                 };
+                let action = settings.as_ref().map(|v| v.action);
                 let auto_remote = action == Some(VitalsOutOfRangeAction::AutoRemote);
-                let close = action == Some(VitalsOutOfRangeAction::Cancel);
                 let interrupt = off && !auto_remote;
                 let escalate = if auto_remote {
                     Some(if bp_off {
@@ -2059,6 +2077,10 @@ async fn medical_handler(
                 if interrupt {
                     let judgment = safety_judgment(&s, bl.as_ref(), at);
                     let reason = vitals_reason(&judgment.failed_items);
+                    // `cancel` は中断と同時に中断で終了。理由・代替措置 (業務前 二十 タ) は企業設定の文、空なら既定文
+                    let close = settings
+                        .filter(|v| v.action == VitalsOutOfRangeAction::Cancel)
+                        .map(|v| vitals_cancel_texts(&v, reason));
                     return interrupt_by_judgment(tx, tenant_id, id, judgment, reason, close, at, &log)
                         .await;
                 }
@@ -2114,23 +2136,64 @@ impl VitalsOutOfRangeAction {
     }
 }
 
-/// 企業設定「許容幅外のときの動き」([`sql::VITALS_OUT_OF_RANGE_ACTION`]。行が無ければ `interrupt`)
-async fn vitals_out_of_range_action(
-    tx: &TenantTx<'_>,
-    tenant_id: Uuid,
-) -> Result<VitalsOutOfRangeAction, Error> {
+/// 企業設定の体温・血圧の許容幅外の扱い ([`sql::VITALS_OUT_OF_RANGE_ACTION`])
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VitalsSettings {
+    /// 許容幅外のときの動き (行が無ければ `interrupt`)
+    pub action: VitalsOutOfRangeAction,
+    /// `cancel` で自動で中断で終了にするときの理由 (alc-migrations 265。空・空白だけは None = 既定文)
+    pub cancel_reason: Option<String>,
+    /// 同じく代替措置の内容 (同上)
+    pub cancel_alternative_measure: Option<String>,
+}
+
+/// ③ 中止 (企業設定 `cancel`) で自動で中断で終了にした点呼の理由の既定文の頭 (後ろに ` (<理由の語>)` を付ける)
+pub const VITALS_CANCEL_DEFAULT_REASON: &str = "体温・血圧が平時の値から外れたため自動で中止";
+
+/// ③ 中止で自動で中断で終了にした点呼の代替措置の既定文
+pub const VITALS_CANCEL_DEFAULT_ALTERNATIVE_MEASURE: &str =
+    "点呼を中止。必要な場合は新規に点呼を行う";
+
+/// ③ 中止で自動で中断で終了にする点呼の (理由, 代替措置) (業務前 二十 タ)。企業設定の文があればそれ、空なら既定文。
+/// 理由の既定文には外れた項目の語 ([`vitals_reason`]。体温か血圧) を括弧で付ける (語が無ければ付けない)
+pub fn vitals_cancel_texts(settings: &VitalsSettings, word: Option<&str>) -> (String, String) {
+    let reason = settings
+        .cancel_reason
+        .clone()
+        .unwrap_or_else(|| match word {
+            Some(w) => format!("{VITALS_CANCEL_DEFAULT_REASON} ({w})"),
+            None => VITALS_CANCEL_DEFAULT_REASON.to_owned(),
+        });
+    let alternative = settings
+        .cancel_alternative_measure
+        .clone()
+        .unwrap_or_else(|| VITALS_CANCEL_DEFAULT_ALTERNATIVE_MEASURE.to_owned());
+    (reason, alternative)
+}
+
+/// 企業設定「許容幅外のときの動き」と `cancel` の理由・代替措置を 1 回で読む ([`sql::VITALS_OUT_OF_RANGE_ACTION`])
+async fn vitals_settings(tx: &TenantTx<'_>, tenant_id: Uuid) -> Result<VitalsSettings, Error> {
     Ok(tx
         .query_typed_opt(sql::VITALS_OUT_OF_RANGE_ACTION, &[(&tenant_id, Type::UUID)])
         .await?
-        .map_or(VitalsOutOfRangeAction::Interrupt, |r| {
-            VitalsOutOfRangeAction::from_db(r.get::<_, &str>(0))
-        }))
+        .map_or(
+            VitalsSettings {
+                action: VitalsOutOfRangeAction::Interrupt,
+                cancel_reason: None,
+                cancel_alternative_measure: None,
+            },
+            |r| VitalsSettings {
+                action: VitalsOutOfRangeAction::from_db(r.get::<_, &str>(0)),
+                cancel_reason: clean(r.get(1)),
+                cancel_alternative_measure: clean(r.get(2)),
+            },
+        ))
 }
 
 /// 安全判定で中断する (status = interrupted・`interrupted_at`・判定を書き、点呼の記録を作って閉じる)。webhook
 /// `tenko_interrupted` (`data.failed_items`。体温・血圧の許容外で中断したときは `data.reason` に理由の語も) を渡す。
-/// `close` は中断と同時に「中断で終了」にする (企業設定 `cancel` の許容幅外。運行管理者の確認待ちの枠に出さない。
-/// ユーザー決定 2026-12-15。Refs alc-app#676)
+/// `close` が在れば中断と同時に「中断で終了」にし、その (理由, 代替措置) を書く (企業設定 `cancel` の許容幅外。運行管理者の
+/// 確認待ちの枠に出さない。ユーザー決定 2026-12-15。終了者は点呼の責任者 ([`sql::UPDATE_SAFETY_JUDGMENT`])。Refs alc-app#676)
 #[allow(clippy::too_many_arguments)]
 async fn interrupt_by_judgment(
     tx: &TenantTx<'_>,
@@ -2138,20 +2201,24 @@ async fn interrupt_by_judgment(
     id: Uuid,
     judgment: SafetyJudgment,
     reason: Option<&str>,
-    close: bool,
+    close: Option<(String, String)>,
     at: DateTime<Utc>,
     log: &crate::LogSink,
 ) -> Result<Flow, Error> {
     let next = "interrupted";
     let interrupted_at = Some(at);
     let judgment_json = serde_json::to_value(&judgment).expect("判定は JSON にできる");
-    let args: [Arg<'_>; 6] = [
+    let closing = close.is_some();
+    let (close_reason, close_alternative) = close.unzip();
+    let args: [Arg<'_>; 8] = [
         (&next, Type::TEXT),
         (&judgment_json, Type::JSONB),
         (&interrupted_at, Type::TIMESTAMPTZ),
         (&id, Type::UUID),
         (&tenant_id, Type::UUID),
-        (&close, Type::BOOL),
+        (&closing, Type::BOOL),
+        (&close_reason, Type::TEXT),
+        (&close_alternative, Type::TEXT),
     ];
     let s = match close_with_record(tx, one(tx, sql::UPDATE_SAFETY_JUDGMENT, &args), log).await? {
         Ok(s) => s,
@@ -2581,19 +2648,23 @@ async fn self_declaration_handler(
                     let interrupted_at: Option<DateTime<Utc>> = None;
                     let judgment_json =
                         serde_json::to_value(&judgment).expect("判定は JSON にできる");
+                    // 中断しないので中断で終了の 3 列 ($7・$8 と終了者) は変えない (引数の数は合わせて NULL)
                     let close = false;
-                    let args: [Arg<'_>; 6] = [
+                    let no_text: Option<String> = None;
+                    let args: [Arg<'_>; 8] = [
                         (&next, Type::TEXT),
                         (&judgment_json, Type::JSONB),
                         (&interrupted_at, Type::TIMESTAMPTZ),
                         (&id, Type::UUID),
                         (&tenant_id, Type::UUID),
                         (&close, Type::BOOL),
+                        (&no_text, Type::TEXT),
+                        (&no_text, Type::TEXT),
                     ];
                     let s = one(tx, sql::UPDATE_SAFETY_JUDGMENT, &args).await?;
                     return Ok(Flow::Session(Box::new(s), Vec::new()));
                 }
-                interrupt_by_judgment(tx, tenant_id, id, judgment, None, false, at, &log).await
+                interrupt_by_judgment(tx, tenant_id, id, judgment, None, None, at, &log).await
             })
         },
     )
@@ -2931,16 +3002,18 @@ async fn resume_handler(
 
 /// 再開・中断で終了を判断した運行管理者の氏名 (業務前 二十 ヨ)。本文の値があればそれ、無ければログインの利用者の
 /// 名前 (kit の復元は name を空で入れるため、空ならメール)。運行管理者の鍵 (利用者なし) で本文も無ければ None。
-/// None を断るかは呼び手が決める (`resume` は必須で 400、`close-interrupted` は NULL のまま通す)
+/// None を断るかは呼び手が決める (`resume`・`close-interrupted` とも必須で 400)
 pub fn manager_name(given: Option<&str>, user: Option<&AuthUser>) -> Option<String> {
     clean(given)
         .or_else(|| user.and_then(|u| clean(Some(&u.name)).or_else(|| clean(Some(&u.email)))))
 }
 
-/// 中断した点呼を「中断で終了」にする (alc-migrations 262。ユーザー決定 2026-12-15。Refs alc-app#676)。記録は「中断」のまま
-/// (status は `interrupted`)、時刻・終えた人・理由だけ書き、運行管理者の確認待ちから外す。認可は [`resume_handler`] と同じ
-/// (管理者ログインか運行管理者の鍵。キオスクの鍵は 401)。氏名は [`manager_name`] で、無くても断らない (席の鍵で本文に
-/// 無ければ NULL。「わざわざ入れる必要ない」ユーザー決定 2026-12-15)。webhook は渡さない
+/// 中断した点呼を「中断で終了」(= 従事させない) にする (alc-migrations 262。ユーザー決定 2026-12-15・16。Refs alc-app#676)。
+/// status は `interrupted` のまま、時刻・終えた人・理由・代替措置を書き、運行管理者の確認待ちから外す。認可は [`resume_handler`]
+/// と同じ (管理者ログインか運行管理者の鍵。キオスクの鍵は 401)。業務前 二十 タ (従事できないと判断した理由と代替措置の内容) の
+/// 記録なので、理由と代替措置が空なら 400 `reason_and_alternative_required`、氏名 ([`manager_name`]。運行管理者の席でも
+/// 本人確認した運行管理者の名前が画面から来る) が無ければ 400 `closed_by_name_required` (再開と同じ)。閉じたら点呼の記録を
+/// 1 行追記する ([`close_with_record`]。中断した時の行は残る。書けなければ閉じない)。webhook は渡さない
 async fn close_interrupted_handler(
     State(state): State<AppState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
@@ -2952,10 +3025,27 @@ async fn close_interrupted_handler(
     if user.is_none() && !dev.is_tenko_manager() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let (Some(reason), Some(alternative_measure)) = (
+        clean(body.reason.as_deref()),
+        clean(body.alternative_measure.as_deref()),
+    ) else {
+        return bad_request(
+            "reason_and_alternative_required",
+            "従事できないと判断した理由と代替措置の内容を入れてください。入力欄が無い場合は画面を更新してください",
+        )
+        .into_response();
+    };
+    let log = state.log.clone();
     // 運行管理者の鍵からは NULL のまま (resume と同じ)
     let by = user.as_ref().map(|Extension(u)| u.user_id);
-    let by_name = manager_name(body.closed_by_name.as_deref(), user.as_ref().map(|u| &u.0));
-    let reason = clean(body.reason.as_deref());
+    let Some(by_name) = manager_name(body.closed_by_name.as_deref(), user.as_ref().map(|u| &u.0))
+    else {
+        return bad_request(
+            "closed_by_name_required",
+            "中断で終了した運行管理者の氏名は必須です",
+        )
+        .into_response();
+    };
     run(
         state,
         tenant_id,
@@ -2983,19 +3073,23 @@ async fn close_interrupted_handler(
                         "この点呼は中断で終了できません",
                     )));
                 }
-                let s = one(
-                    tx,
-                    sql::CLOSE_INTERRUPTED,
-                    &[
-                        (&reason, Type::TEXT),
-                        (&by, Type::UUID),
-                        (&by_name, Type::TEXT),
-                        (&id, Type::UUID),
-                        (&tenant_id, Type::UUID),
-                    ],
+                // 閉じたら点呼の記録を 1 行追記 (中断した時の行の後に、判定結果 (ヨ) と理由・代替措置・終えた人 (タ) の行)
+                let args: [Arg<'_>; 6] = [
+                    (&reason, Type::TEXT),
+                    (&by, Type::UUID),
+                    (&by_name, Type::TEXT),
+                    (&id, Type::UUID),
+                    (&tenant_id, Type::UUID),
+                    (&alternative_measure, Type::TEXT),
+                ];
+                Ok(
+                    match close_with_record(tx, one(tx, sql::CLOSE_INTERRUPTED, &args), &log)
+                        .await?
+                    {
+                        Ok(s) => Flow::Session(Box::new(s), Vec::new()),
+                        Err(e) => Flow::Api(e),
+                    },
                 )
-                .await?;
-                Ok(Flow::Session(Box::new(s), Vec::new()))
             })
         },
     )
@@ -3502,6 +3596,39 @@ mod tests {
         );
         // 申告だけの中断は体温・血圧の理由にならない
         assert_eq!(vitals_reason(&items(&["fatigue"])), None);
+    }
+
+    #[test]
+    fn vitals_cancel_texts_prefers_settings_then_defaults() {
+        let set = |r: Option<&str>, a: Option<&str>| VitalsSettings {
+            action: VitalsOutOfRangeAction::Cancel,
+            cancel_reason: r.map(str::to_owned),
+            cancel_alternative_measure: a.map(str::to_owned),
+        };
+        // 企業設定の文があればそのまま (語は付けない)
+        assert_eq!(
+            vitals_cancel_texts(
+                &set(Some("会社の理由"), Some("会社の措置")),
+                Some(BP_OVER_TOLERANCE_REASON)
+            ),
+            ("会社の理由".to_owned(), "会社の措置".to_owned())
+        );
+        // 空なら既定文。理由には外れた項目の語を括弧で付ける
+        assert_eq!(
+            vitals_cancel_texts(&set(None, None), Some(TEMPERATURE_OVER_TOLERANCE_REASON)),
+            (
+                format!("{VITALS_CANCEL_DEFAULT_REASON} ({TEMPERATURE_OVER_TOLERANCE_REASON})"),
+                VITALS_CANCEL_DEFAULT_ALTERNATIVE_MEASURE.to_owned()
+            )
+        );
+        // 片方だけの設定と、語が無いとき
+        assert_eq!(
+            vitals_cancel_texts(&set(None, Some("会社の措置")), None),
+            (
+                VITALS_CANCEL_DEFAULT_REASON.to_owned(),
+                "会社の措置".to_owned()
+            )
+        );
     }
 
     #[test]

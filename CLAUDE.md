@@ -137,9 +137,11 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
   再開のたびに `tenko_resume_events` (alc-migrations 255。追記だけ。親に付ける) へ同じ transaction で 1 行 (`sql::INSERT_RESUME_EVENT`。
   kind = `manager`/`self`、`resume_to` は子が始める段 (有効時間切れで `medical_pending` へ戻した後)。書けなければ再開ごと失敗。認定要件 12)。
   `POST …/close-interrupted` (alc-migrations 262) は中断を「中断」のまま確定して運行管理者の確認待ちから外す (status は `interrupted` のまま、
-  `interrupt_closed_at`・`_by_user_id`・`_by_name`・`interrupt_close_reason` を書く。本文 `{reason?, closed_by_name?}`。認可と氏名は `resume` と同じ `manager_name` だが氏名は必須にしない
-  (席の鍵で無ければ NULL。画面は 1 クリック)。再開済み・子あり・終了済み・中断でないは 400 `session_not_closable`。webhook なし)。終了後は `resume`・`self-resume` を受けない。
-  企業設定 `cancel` の許容幅外の中断は、中断と同時に `interrupt_closed_at` だけ入る (人・理由は NULL。ユーザー決定 2026-12-15)。
+  `interrupt_closed_at`・`_by_user_id`・`_by_name`・`interrupt_close_reason`・`alternative_measure` を書く。本文 `{reason, alternative_measure, closed_by_name}`。業務前 二十 タの記録なので
+  理由・代替措置が空なら 400 `reason_and_alternative_required`、氏名 (認可とも `resume` と同じ `manager_name`。席の鍵でも画面が本人確認した名前を送る) が無ければ 400 `closed_by_name_required`。
+  再開済み・子あり・終了済み・中断でないは 400 `session_not_closable`。閉じたら `close_with_record` で点呼の記録を 1 行追記 (中断時の行と 2 行。webhook なし)。終了後は `resume`・`self-resume` を受けない。
+  企業設定 `cancel` の許容幅外の中断は、中断と同時に中断で終了も入り、同じ UPDATE で理由・代替措置 (企業設定 `vitals_cancel_reason`・`vitals_cancel_alternative_measure`。alc-migrations 265。
+  空なら既定文 `vitals_cancel_texts`) と終了者 = 点呼の責任者 (`responsible_manager_name`。自動点呼にも責任者が居る) を書く (record_data にも入る。ユーザー決定 2026-12-16)。
   一覧の要素と `GET /api/tenko/sessions/{id}` は `interrupted_stage` (中断した段 = `child_start` の status。`interrupted` でなければ null) を足す
   (`ListedSession`・`SessionWithStandBp`。`TenkoSession` には足さない = record_data は変わらない。携行品のマスタは要求ごとに 1 回だけ数える)。
 - アルコールの段は測定の保存 (`PUT /measurements/{id}` の `tenko_session_id`) で**測定の行の値から**進める。アルコールの結果を本文で受ける
@@ -171,6 +173,6 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
   `/internal/webhooks/fire` へ渡す (Service Binding `ALC_TENKO`。本番 `alc-tenko`・staging `alc-tenko-staging`)。dev の要求は渡さない。
   点呼通知 (Refs yhonda-ohishi-alc/alc-app#676): 遠隔点呼を指示の確認・運行報告で判定待ちにしたら `remote_tenko_pending` (`it_tenko_pending` と同じ本文。`tenko::normal::pending_event`。切り替えた対面点呼・押し直しの 400 では渡さない)。
   判定前が IT点呼・遠隔点呼の判定 (判定待ちを閉じる・先に閉じた記録への判定の両方。OK も NG も) は `tenko_judged` (`data`: session_id・employee_id・employee_name・tenko_type・tenko_method・judgment・judged_by_name・judgment_method・reason・alternative_measure。`judgment::judged_event`)。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 72・api_db 16・files_db 22・normal_tenko_db 30・alert_db 33・deferred_tenko_db 14・bp_db 14・report_db 17・bp_settings_db 22・upload_db 2・tenko_flow_db 49) はテストを足したら上げる。
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 74・api_db 16・files_db 22・normal_tenko_db 30・alert_db 33・deferred_tenko_db 14・bp_db 14・report_db 17・bp_settings_db 22・upload_db 2・tenko_flow_db 59) はテストを足したら上げる。
 - public repo: ホスト名・account ID・tenant UUID・Hyperdrive の設定の ID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-trouble-worker と同じ rev)。
