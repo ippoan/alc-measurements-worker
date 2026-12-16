@@ -374,10 +374,29 @@ pub async fn employee_name(
         .map(|r| r.get(0)))
 }
 
+/// 記録に書くセッション。子の点呼は親の運行管理者の再開の欄を写して始まる (`super::flow::sql::CREATE_CHILD`。
+/// [`super::flow::manager_resumed`] が使うのでセッションの列はそのまま) が、記録にそのまま出すと子自身の判定と親の再開者が
+/// 同じ行に並び「この判定で中断 → この人が再開」と誤って読める (業務前 二十 ヨ)。写したままの再開 (本人確認の方法があり、
+/// 運行管理者の再開ではない) なら再開の 4 欄 (時刻・理由・user_id・氏名) を空にした写しを返す。本人確認の方法 (業務前 十三) は残す。
+/// 写しでなければ None (記録はセッションのまま)。親の再開は再開の口が親の記録に 1 行足して残す。record_payload は変えない
+pub fn record_view(s: &TenkoSession) -> Option<TenkoSession> {
+    if s.resume_identity_method.is_none() || super::flow::manager_resumed(s) {
+        return None;
+    }
+    let mut v = s.clone();
+    v.resumed_at = None;
+    v.resume_reason = None;
+    v.resumed_by_user_id = None;
+    v.resumed_by_name = None;
+    Some(v)
+}
+
 /// 閉じたセッションの点呼記録を 1 件書く (rust の `create_tenko_record` / `insert_record`)。
 /// 社員の名前は同じ transaction で引き (無ければ空)、指示事項は予定から引く (予定が無ければ NULL)。
 /// 点呼方法はセッションの列のまま (遠隔点呼へ切り替えたセッションを自動点呼として記録しない)
 pub async fn write_record(tx: &TenantTx<'_>, s: &TenkoSession) -> Result<(), Error> {
+    let view = record_view(s);
+    let s = view.as_ref().unwrap_or(s);
     let name = employee_name(tx, s.tenant_id, s.employee_id)
         .await?
         .unwrap_or_default();
@@ -654,6 +673,38 @@ pub(crate) mod tests {
             interrupt_closed_by_name: None,
             interrupt_close_reason: None,
         }
+    }
+
+    #[test]
+    fn record_view_drops_only_a_copied_manager_resume() {
+        let at = sample_session().started_at;
+        let mut s = sample_session();
+        // 再開の無い点呼・運行管理者が再開した点呼 (本人確認の方法なし) はそのまま
+        assert_eq!(record_view(&s), None);
+        s.resumed_at = at;
+        s.resume_reason = Some("理由".into());
+        s.resumed_by_user_id = Some(Uuid::nil());
+        s.resumed_by_name = Some("運行 太郎".into());
+        assert_eq!(record_view(&s), None);
+        // 子の点呼 (親の再開を写し、本人確認の方法がある) は再開の 4 欄だけ空に
+        s.resume_identity_method = Some("vein".into());
+        let v = record_view(&s).unwrap();
+        assert_eq!(
+            (
+                v.resumed_at,
+                v.resume_reason.clone(),
+                v.resumed_by_user_id,
+                v.resumed_by_name.clone()
+            ),
+            (None, None, None, None)
+        );
+        assert_eq!(v.resume_identity_method.as_deref(), Some("vein"));
+        let mut back = v;
+        back.resumed_at = s.resumed_at;
+        back.resume_reason = s.resume_reason.clone();
+        back.resumed_by_user_id = s.resumed_by_user_id;
+        back.resumed_by_name = s.resumed_by_name.clone();
+        assert_eq!(back, s);
     }
 
     #[test]

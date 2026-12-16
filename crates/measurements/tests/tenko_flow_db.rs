@@ -273,7 +273,8 @@ async fn records(session: Uuid) -> Vec<(String, String, Value, String)> {
     admin()
         .await
         .query(
-            "SELECT status, tenko_method, record_data, record_hash FROM alc_api.tenko_records WHERE session_id = $1",
+            "SELECT status, tenko_method, record_data, record_hash FROM alc_api.tenko_records WHERE session_id = $1 \
+             ORDER BY recorded_at",
             &[&session],
         )
         .await
@@ -1015,7 +1016,8 @@ async fn safety_judgment_interrupt_resume_and_cancel() {
         (c["status"].clone(), c["cancel_reason"].clone()),
         (json!("cancelled"), json!("取りやめ"))
     );
-    assert_eq!(records(id).await.len(), 2);
+    // 中断した時・運行管理者が再開した時・中止の 3 行
+    assert_eq!(records(id).await.len(), 3);
     assert_eq!(
         send(&app, "POST", &uri("cancel"), t, Some(json!({})))
             .await
@@ -1074,6 +1076,220 @@ async fn safety_judgment_interrupt_resume_and_cancel() {
         .status,
         404
     );
+}
+
+/// 再開の欄 (時刻・理由・user_id・氏名) を 1 行で: (resumed_at があるか, resume_reason, resumed_by_user_id, resumed_by_name, resume_identity_method)
+fn resume_cols(data: &Value) -> (bool, Value, Value, Value, Value) {
+    (
+        !data["resumed_at"].is_null(),
+        data["resume_reason"].clone(),
+        data["resumed_by_user_id"].clone(),
+        data["resumed_by_name"].clone(),
+        data["resume_identity_method"].clone(),
+    )
+}
+
+/// 点呼記録の列の再開の欄 (resumed_at があるか, resume_reason) を記録の順に
+async fn record_resume_columns(session: Uuid) -> Vec<(bool, Option<String>)> {
+    admin()
+        .await
+        .query(
+            "SELECT resumed_at IS NOT NULL, resume_reason FROM alc_api.tenko_records \
+             WHERE session_id = $1 ORDER BY recorded_at",
+            &[&session],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect()
+}
+
+/// 業務前 二十 ヨ: 運行管理者が再開したら、親の点呼の記録に「中断に至った判定結果 + 再開者・理由・時刻」の行を 1 行足す
+/// (中断した時の行は残す。追記だけ)。続きの子の点呼の記録は親の再開の欄を写さない (子自身の判定と親の再開者が同じ行に
+/// 並ばない)。子を運行管理者が再開すれば、子の記録に子自身の判定と再開者がそろう。書けなければ再開ごと戻す
+#[tokio::test]
+async fn manager_resume_appends_parent_record_with_judgment() {
+    reject_triggers().await;
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "再開 記録").await;
+    baseline(t, emp).await;
+    let key = [("X-Device-Role", "device-tenko-manager")];
+    let u = |id: Uuid, step: &str| format!("/api/tenko/sessions/{id}/{step}");
+    let parent = sess(
+        t,
+        emp,
+        "pre_operation",
+        "自動点呼",
+        "self_declaration_pending",
+        &[
+            ("systolic", "150"),
+            ("temperature", "36.4"),
+            ("medical_measured_at", "NOW()"),
+        ],
+    )
+    .await;
+    let s = send(
+        &app,
+        "PUT",
+        &u(parent, "self-declaration"),
+        t,
+        Some(json!({ "illness": true, "fatigue": false, "sleep_deprivation": false })),
+    )
+    .await
+    .json();
+    assert_eq!(s["status"], "interrupted");
+    let failed = json!(["systolic", "illness"]);
+    assert_eq!(records(parent).await.len(), 1);
+
+    // 運行管理者の再開: 親の記録が 2 行 (中断した時・再開した時)。再開した時の行に判定と再開者・理由・時刻がそろう
+    let r = send_h(
+        &app,
+        "POST",
+        &u(parent, "resume"),
+        t,
+        &key,
+        Some(json!({ "reason": "確認済み", "resumed_by_name": "運行 太郎" })),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let recs = records(parent).await;
+    assert_eq!(recs.len(), 2);
+    let (first, second) = (&recs[0].2, &recs[1].2);
+    assert_eq!(
+        (recs[0].0.as_str(), recs[1].0.as_str()),
+        ("interrupted", "interrupted")
+    );
+    assert_eq!(
+        resume_cols(first),
+        (false, Value::Null, Value::Null, Value::Null, Value::Null)
+    );
+    assert_eq!(
+        resume_cols(second),
+        (
+            true,
+            json!("確認済み"),
+            Value::Null,
+            json!("運行 太郎"),
+            Value::Null
+        )
+    );
+    assert_eq!(first["safety_judgment"]["failed_items"], failed);
+    assert_eq!(second["safety_judgment"]["failed_items"], failed);
+    assert_eq!(first["interrupted_at"], second["interrupted_at"]);
+    assert_ne!(recs[0].3, recs[1].3);
+    assert_eq!(
+        record_resume_columns(parent).await,
+        vec![(false, None), (true, Some("確認済み".to_owned()))]
+    );
+
+    // キオスクが続きの子を作り、子が別の理由で中断: 子の記録 (record_data・列) に親の再開の欄は出ない。本人確認の方法は残る
+    let got = send(
+        &app,
+        "POST",
+        &u(parent, "self-resume"),
+        t,
+        Some(json!({ "reason": "キオスクから", "identity": { "employee_id": emp, "method": "vein" } })),
+    )
+    .await;
+    assert_eq!(got.status, 200);
+    let child: Uuid = got.json()["id"].as_str().unwrap().parse().unwrap();
+    let i = send(
+        &app,
+        "POST",
+        &u(child, "interrupt"),
+        t,
+        Some(json!({ "reason": "再び体調" })),
+    )
+    .await;
+    assert_eq!(i.json()["status"], "interrupted");
+    let crecs = records(child).await;
+    assert_eq!(crecs.len(), 1);
+    assert_eq!(
+        resume_cols(&crecs[0].2),
+        (false, Value::Null, Value::Null, Value::Null, json!("vein"))
+    );
+    assert_eq!(crecs[0].2["cancel_reason"], "再び体調");
+    assert_eq!(record_resume_columns(child).await, vec![(false, None)]);
+    // セッションの列は親の再開を写したまま (運行管理者の再開の要否 = manager_resumed に使う)、親に結んである
+    let row = admin()
+        .await
+        .query_one(
+            "SELECT resumed_by_name, parent_session_id FROM alc_api.tenko_sessions WHERE id = $1",
+            &[&child],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            row.get::<_, Option<String>>(0),
+            row.get::<_, Option<Uuid>>(1)
+        ),
+        (Some("運行 太郎".to_owned()), Some(parent))
+    );
+
+    // 子を運行管理者が再開: 子の再開した時の記録に、子自身の中断の理由と再開者がそろう。親の記録は増えない
+    let r = send_h(
+        &app,
+        "POST",
+        &u(child, "resume"),
+        t,
+        &key,
+        Some(json!({ "reason": "再確認", "resumed_by_name": "運行 次郎" })),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let crecs = records(child).await;
+    assert_eq!(crecs.len(), 2);
+    assert_eq!(
+        resume_cols(&crecs[1].2),
+        (
+            true,
+            json!("再確認"),
+            Value::Null,
+            json!("運行 次郎"),
+            Value::Null
+        )
+    );
+    assert_eq!(crecs[1].2["cancel_reason"], "再び体調");
+    assert_eq!(records(parent).await.len(), 2);
+
+    // 記録が書けなければ再開ごと戻す (再開の欄・再開の記録・点呼の記録のどれも残らない)
+    let rejected = sess(
+        t,
+        emp,
+        "pre_operation",
+        "自動点呼",
+        "interrupted",
+        &[("location", "'TEST-REJECT-RECORD'")],
+    )
+    .await;
+    let r = send_h(
+        &app,
+        "POST",
+        &u(rejected, "resume"),
+        t,
+        &key,
+        Some(json!({ "reason": "確認済み", "resumed_by_name": "運行 太郎" })),
+    )
+    .await;
+    assert_eq!(r.status, 500);
+    assert!(app
+        .logs()
+        .iter()
+        .any(|l| l.starts_with("measurements: session resume failed: db (")));
+    let row = admin()
+        .await
+        .query_one(
+            "SELECT resumed_by_name FROM alc_api.tenko_sessions WHERE id = $1",
+            &[&rejected],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, Option<String>>(0), None);
+    assert!(resume_events(rejected).await.is_empty());
+    assert!(records(rejected).await.is_empty());
 }
 
 /// 要件 10 の下限側: 切り替えていない点呼で、血圧の最低が下限を下回る・体温が下限を下回ると安全判定で中断する
