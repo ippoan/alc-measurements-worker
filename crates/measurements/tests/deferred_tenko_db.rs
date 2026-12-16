@@ -594,7 +594,8 @@ async fn test_sweep_confirms_only_aged_pending_as_normal_tenko() {
 
     let mut pg = rt_client().await;
     let (log, logs) = log_sink();
-    let tenko = MockService::ok();
+    // alc-tenko-worker の fire の口は 202 で受ける (ok() の 204 だと断られたログが 1 行増える)
+    let tenko = MockService::with(202, false);
     let summary = sweep(&mut pg, &log, Some(tenko.clone() as SharedService))
         .await
         .unwrap();
