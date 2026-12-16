@@ -76,8 +76,8 @@ use uuid::Uuid;
 use super::fire::{Event, PendingFire};
 use super::normal::{pending_event, REMOTE_TENKO_PENDING, TENKO_METHOD_IT, TENKO_METHOD_NORMAL};
 use super::record::{
-    close_with_record, employee_name, TenkoSession, MEASUREMENT_JOIN, RETURNING_SESSION,
-    SESSION_COLUMNS,
+    close_with_record, employee_name, write_record, TenkoSession, MEASUREMENT_JOIN,
+    RETURNING_SESSION, SESSION_COLUMNS,
 };
 use crate::bp::jst;
 use crate::carins::{lookup_expiry, CarinsLookup};
@@ -2919,6 +2919,9 @@ async fn resume_handler(
                     },
                 )
                 .await?;
+                // 親の点呼の記録をもう 1 行 (追記。中断した時の行は残す)。中断に至った判定結果 (安全判定・測定値) と
+                // 再開を判断した運行管理者の氏名・理由・時刻が同じ行にそろう (業務前 二十 ヨ)。書けなければ再開ごと戻す
+                write_record(tx, &s).await?;
                 Ok(Flow::Session(Box::new(s), Vec::new()))
             })
         },
