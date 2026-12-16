@@ -6968,7 +6968,7 @@ async fn driver_restart_cancel_releases_schedule() {
 }
 
 /// 予定から始めた点呼 P を中断 → 運行管理者が再開 → キオスクで続きの子 C を作る。→ (P, C)。
-/// 予定の消費は一番上の P のまま (C は P の schedule_id を写すだけ)
+/// 子を作ると予定の消費は P から C へ付け替わる
 async fn scheduled_parent_and_child(app: &App, t: Uuid, emp: Uuid, sch: Uuid) -> (Uuid, Uuid) {
     let got = start_scheduled(app, t, sch, emp).await;
     assert_eq!(got.status, 201);
@@ -7002,12 +7002,12 @@ async fn scheduled_parent_and_child(app: &App, t: Uuid, emp: Uuid, sch: Uuid) ->
         (json!(parent), json!(sch))
     );
     let child: Uuid = c["id"].as_str().unwrap().parse().unwrap();
-    assert_eq!(schedule_consumption(sch).await, (true, Some(parent)));
+    assert_eq!(schedule_consumption(sch).await, (true, Some(child)));
     (parent, child)
 }
 
-// 中断から再開した子の点呼を「最初からやり直す」で取り消しても、予定を未消費に戻す (予定の消費は親の id なので、
-// 子の id では探せなかった)。親の中断の点呼には触らない (運行管理者の確認待ちに残る)。同じ予定で新しく始められる
+// 中断から再開した子の点呼を「最初からやり直す」で取り消しても、予定を未消費に戻す (子を作るときに予定の消費を
+// 子へ付け替えるので、子の id で戻せる)。親の中断の点呼には触らない (運行管理者の確認待ちに残る)。同じ予定で新しく始められる
 #[tokio::test]
 async fn driver_restart_cancel_of_child_releases_schedule() {
     let app = app().await;
@@ -7029,7 +7029,7 @@ async fn driver_restart_cancel_of_child_releases_schedule() {
 }
 
 // 子のやり直しで戻した予定を新しい点呼 N が消費した後に、中断のまま残っていた親 P をやり直しの理由で取り消しても、
-// 予定は N の消費のまま (P の家系は今の消費者ではない)
+// 予定は N の消費のまま (予定は P を指していない)
 #[tokio::test]
 async fn restart_cancel_of_stale_parent_keeps_new_consumer() {
     let app = app().await;
