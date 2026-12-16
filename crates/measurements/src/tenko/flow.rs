@@ -1416,6 +1416,29 @@ pub async fn back_to_medical_if_expired(
     .await
 }
 
+/// 業務前で体温が測定に無ければ、状態を `medical_pending` へ戻す (業務前 七「体温は毎回測る」)。血圧の許容外で体温なしのまま
+/// 進めた自動点呼が遠隔点呼へ移ったとき、自己申告へ進めずに遠隔点呼として体温を測らせる (ユーザー決定 2026-12-16。
+/// Refs ippoan/alc-app#676)。戻さないときは受けたセッションをそのまま返す
+async fn back_to_medical_if_no_temperature(
+    tx: &TenantTx<'_>,
+    s: TenkoSession,
+) -> Result<TenkoSession, Error> {
+    if !needs_temperature(&s) {
+        return Ok(s);
+    }
+    one(
+        tx,
+        sql::BACK_TO_MEDICAL,
+        &[(&s.id, Type::UUID), (&s.tenant_id, Type::UUID)],
+    )
+    .await
+}
+
+/// 業務前で体温が測定に無く、まだ体温・血圧の段に居ない点呼か ([`back_to_medical_if_no_temperature`] が戻す)
+pub fn needs_temperature(s: &TenkoSession) -> bool {
+    s.tenko_type == "pre_operation" && s.temperature.is_none() && s.status != "medical_pending"
+}
+
 // --- 口 ---
 
 pub fn router() -> Router<AppState> {
@@ -1879,18 +1902,10 @@ async fn medical_handler(
                         ),
                     )));
                 }
-                // 体温は毎回測る (業務前 七。オーナー決定 2026-12-04)。無ければ段を進めず、測定にも書かない
-                // (体温が無いと安全判定が体温を飛ばして pass になり得る。要件 18。Refs ippoan/alc-app#724)
-                if body.temperature.is_none() {
-                    return Ok(Flow::Api(bad_request(
-                        "temperature_required",
-                        "体温を測ってから次へ進んでください",
-                    )));
-                }
-                // 測定から有効時間 (社員の基準値。体温は無ければ 30 分) を過ぎた値は受けない (業務前 八)
+                // 測定から有効時間 (社員の基準値。体温は無ければ 30 分) を過ぎた値は受けない (業務前 八)。体温の時刻は体温があるときだけ見る
                 let v = validity(tx, tenant_id, cur.employee_id).await?;
                 let minutes = v.temperature_minutes;
-                if let Some(measured_at) = body.medical_measured_at {
+                if let (Some(_), Some(measured_at)) = (body.temperature, body.medical_measured_at) {
                     if medical_expired(measured_at, minutes, at) {
                         return Ok(Flow::Api(bad_request(
                             "measurement_expired",
@@ -1924,10 +1939,20 @@ async fn medical_handler(
                 // ユーザー決定 2026-12-14。Refs ippoan/alc-app#676)。中断は測定台の血圧が無い切り替えより先に見る
                 let bl = health_baseline(tx, tenant_id, cur.employee_id).await?;
                 let (bp_off, temp_off) = vitals_off(bl.as_ref(), bp.0, bp.1, body.temperature);
+                let auto = cur.tenko_method == AUTO;
+                // 体温は毎回測る (業務前 七。オーナー決定 2026-12-04)。無ければ段を進めない (体温が無いと安全判定が体温を
+                // 飛ばして pass になり得る。要件 18。Refs ippoan/alc-app#724)。ただし自動点呼で血圧が許容外なら、体温なしのまま
+                // 下の中断・遠隔点呼・中止へ進める (キオスクは赤を出して 10 秒後に送る。体温は測定に NULL のまま。遠隔点呼へ
+                // 移ったら体温・血圧の段へ戻して体温を測らせる。ユーザー決定 2026-12-16。Refs ippoan/alc-app#676)
+                if body.temperature.is_none() && !(auto && bp_off) {
+                    return Ok(Flow::Api(bad_request(
+                        "temperature_required",
+                        "体温を測ってから次へ進んでください",
+                    )));
+                }
                 // 企業設定が `auto_remote` のテナントは中断せず遠隔点呼へ直行する (#987 の元の動き。両方外れて
                 // いれば血圧の語)。`interrupt` と `cancel` はどちらも中断。`cancel` は中断と同時に「中断で終了」にする
                 // (運行管理者の確認待ちの枠に出さない。ユーザー決定 2026-12-15。Refs alc-app#676)
-                let auto = cur.tenko_method == AUTO;
                 let off = auto && (bp_off || temp_off);
                 let action = if off {
                     Some(vitals_out_of_range_action(tx, tenant_id).await?)
@@ -2024,6 +2049,8 @@ async fn medical_handler(
                 } else {
                     None
                 };
+                // 体温なしで受けた点呼は、遠隔点呼として体温を測るところから
+                let s = back_to_medical_if_no_temperature(tx, s).await?;
                 Ok(Flow::Session(Box::new(s), event.into_iter().collect()))
             })
         },
@@ -2195,6 +2222,8 @@ async fn escalate_from_vitals_interrupt(
     .await?;
     let event = escalated_event(tx, &s, &reason, at).await?;
     let s = back_to_medical_if_expired(tx, s, at).await?;
+    // 体温なしで中断した点呼は、遠隔点呼として体温を測るところから (自己申告へ進めない)
+    let s = back_to_medical_if_no_temperature(tx, s).await?;
     insert_resume_event(
         tx,
         &s,
@@ -2474,6 +2503,14 @@ async fn self_declaration_handler(
                 };
                 if cur.tenko_type != "pre_operation" || cur.status != "self_declaration_pending" {
                     return Ok(StatusCode::BAD_REQUEST.into());
+                }
+                // 体温・血圧の項目を免除する点呼 (下の excuse_vitals) でも、体温が測定に無いまま判定しない (業務前 七。
+                // 体温・血圧の段へ戻して測らせる。Refs ippoan/alc-app#676)
+                if escalated_for_vitals(cur.remote_escalation_reason.as_deref())
+                    && needs_temperature(&cur)
+                {
+                    let s = back_to_medical_if_no_temperature(tx, cur).await?;
+                    return Ok(Flow::Session(Box::new(s), Vec::new()));
                 }
                 let declaration = serde_json::to_value(SelfDeclaration {
                     illness: body.illness,
