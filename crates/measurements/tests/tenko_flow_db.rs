@@ -7166,3 +7166,235 @@ async fn remote_pending_and_judged_notices() {
     );
     assert_logs_clean(&app, &[t.to_string(), judge.to_string()]);
 }
+
+/// 自動点呼で測定台の血圧が許容外なら、体温なしでも `PUT …/medical` を受けて企業設定どおり中断・遠隔点呼・中止へ進む
+/// (キオスクが赤を出して 10 秒後に送る。体温は測定に NULL。安全判定は血圧で fail)。遠隔点呼へ移ったら自己申告へ進めず
+/// 体温・血圧の段へ戻し、遠隔点呼として体温だけを送れば自己申告へ進む (業務前 七。ユーザー決定 2026-12-16。
+/// Refs yhonda-ohishi-alc/alc-app#676)
+#[tokio::test]
+async fn bp_off_without_temperature_goes_by_action() {
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "無体温 一郎").await;
+    baseline(t, emp).await;
+    // 基準 120/80 ±10 を超える測定台の血圧
+    stand_at(t, emp, 140, 80, "2026-10-22T21:45:00Z").await;
+    let put = |id: Uuid, path: &'static str, body: Value| {
+        let app = &app;
+        async move {
+            send(
+                app,
+                "PUT",
+                &format!("/api/tenko/sessions/{id}/{path}"),
+                t,
+                Some(body),
+            )
+            .await
+            .json()
+        }
+    };
+    let no_temp = || json!({ "medical_manual_input": false });
+    let declare = json!({ "illness": false, "fatigue": false, "sleep_deprivation": false });
+    let state = |m: &Value| {
+        (
+            m["status"].clone(),
+            m["tenko_method"].clone(),
+            m["temperature"].clone(),
+        )
+    };
+    let new_session = || sess(t, emp, "pre_operation", "自動点呼", "medical_pending", &[]);
+    // 遠隔点呼として体温だけを送る → 測定台の血圧を引き直し、許容外の分岐には入らず自己申告へ。申告は血圧では中断しない
+    let remeasure = |id: Uuid| {
+        let declare = declare.clone();
+        async move {
+            let m = put(
+                id,
+                "medical",
+                json!({ "temperature": 36.5, "medical_measured_at": "2026-10-22T21:59:00Z" }),
+            )
+            .await;
+            assert_eq!(
+                (state(&m), m["systolic"].clone()),
+                (
+                    (
+                        json!("self_declaration_pending"),
+                        json!("遠隔点呼"),
+                        json!(36.5)
+                    ),
+                    json!(140)
+                )
+            );
+            let s = put(id, "self-declaration", declare).await;
+            assert_eq!(
+                (s["status"].clone(), s["safety_judgment"]["status"].clone()),
+                (json!("daily_inspection_pending"), json!("pass"))
+            );
+        }
+    };
+
+    // ① 既定 (中断): 体温なしのまま中断。安全判定は血圧の項目で fail (体温を飛ばして pass にならない)
+    let id = new_session().await;
+    let m = put(id, "medical", no_temp()).await;
+    assert_eq!(
+        (
+            state(&m),
+            m["safety_judgment"]["status"].clone(),
+            m["safety_judgment"]["failed_items"].clone()
+        ),
+        (
+            (json!("interrupted"), json!("自動点呼"), Value::Null),
+            json!("fail"),
+            json!(["systolic"])
+        )
+    );
+    assert_eq!(m["interrupt_closed_at"], Value::Null);
+    let ev = events(&app);
+    assert_eq!(
+        (
+            ev.len(),
+            ev[0].0.as_str(),
+            ev[0].1["data"]["reason"].clone()
+        ),
+        (
+            1,
+            "tenko_interrupted",
+            json!("血圧が平時の値の許容幅を超えている")
+        )
+    );
+    // 運転者の「遠隔点呼へ移行」: 自己申告へ進めず体温・血圧の段へ (遠隔点呼として体温を測る)
+    let r = send(
+        &app,
+        "PUT",
+        &format!("/api/tenko/sessions/{id}/escalate-remote"),
+        t,
+        Some(json!({ "reason": "遠隔点呼へ移行" })),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let r = r.json();
+    assert_eq!(
+        (state(&r), r["remote_escalation_reason"].clone()),
+        (
+            (json!("medical_pending"), json!("遠隔点呼"), Value::Null),
+            json!("血圧が平時の値の許容幅を超えている")
+        )
+    );
+    assert_eq!(
+        resume_events(id).await.last().map(|e| e.5.clone()),
+        Some("medical_pending".to_owned())
+    );
+    assert_eq!(events(&app)[0].0, "tenko_escalated");
+    remeasure(id).await;
+
+    // ② auto_remote: 体温なしのまま遠隔点呼へ直行し、体温・血圧の段に留める
+    set_vitals_action(t, "auto_remote").await;
+    let id = new_session().await;
+    let m = put(id, "medical", no_temp()).await;
+    assert_eq!(
+        (state(&m), m["remote_escalation_reason"].clone()),
+        (
+            (json!("medical_pending"), json!("遠隔点呼"), Value::Null),
+            json!("血圧が平時の値の許容幅を超えている")
+        )
+    );
+    assert!(m["escalated_to_remote_at"].is_string());
+    assert_eq!(m["interrupted_at"], Value::Null);
+    let ev = events(&app);
+    assert_eq!((ev.len(), ev[0].0.as_str()), (1, "tenko_escalated"));
+    remeasure(id).await;
+
+    // ③ cancel: 体温なしのまま中断と同時に終了
+    set_vitals_action(t, "cancel").await;
+    let id = new_session().await;
+    let m = put(id, "medical", no_temp()).await;
+    assert_eq!(
+        (
+            state(&m),
+            m["safety_judgment"]["failed_items"].clone(),
+            m["interrupt_closed_at"].is_string()
+        ),
+        (
+            (json!("interrupted"), json!("自動点呼"), Value::Null),
+            json!(["systolic"]),
+            true
+        )
+    );
+    assert_eq!(records(id).await.len(), 1);
+}
+
+/// 体温なしの `PUT …/medical` を受けるのは自動点呼で血圧が許容外のときだけ (許容内・自動点呼でなければ今どおり
+/// `temperature_required` で段も測定も変えない)。体温・血圧の項目を免除する遠隔点呼でも、体温が測定に無いまま
+/// 自己申告の判定をせず体温・血圧の段へ戻す (Refs yhonda-ohishi-alc/alc-app#676)
+#[tokio::test]
+async fn temperature_required_unless_auto_bp_off() {
+    let app = app().await;
+    let t = tenant().await;
+    let medical = |id: Uuid| {
+        let app = &app;
+        async move {
+            let r = send(
+                app,
+                "PUT",
+                &format!("/api/tenko/sessions/{id}/medical"),
+                t,
+                Some(json!({ "medical_manual_input": false })),
+            )
+            .await;
+            (r.status, r.json()["error"].clone())
+        }
+    };
+    let required = (400, json!("temperature_required"));
+
+    // 自動点呼・血圧が許容内 → 400
+    let ok = employee(t, "無体温 二郎").await;
+    baseline(t, ok).await;
+    stand_at(t, ok, 125, 85, "2026-10-22T21:45:00Z").await;
+    let id = sess(t, ok, "pre_operation", "自動点呼", "medical_pending", &[]).await;
+    assert_eq!(medical(id).await, required);
+    assert_eq!(session_status(id).await, "medical_pending");
+
+    // 血圧が許容外でも自動点呼でなければ 400 (遠隔点呼・通常点呼)
+    let high = employee(t, "無体温 三郎").await;
+    baseline(t, high).await;
+    stand_at(t, high, 140, 80, "2026-10-22T21:45:00Z").await;
+    for method in ["遠隔点呼", "通常点呼"] {
+        let id = sess(t, high, "pre_operation", method, "medical_pending", &[]).await;
+        assert_eq!(medical(id).await, required, "{method}");
+        assert_eq!(session_status(id).await, "medical_pending", "{method}");
+    }
+
+    // 体温が測定に無いまま自己申告の段に居る、許容外で切り替えた遠隔点呼 → 判定せず体温・血圧の段へ戻す
+    let id = sess(
+        t,
+        high,
+        "pre_operation",
+        "遠隔点呼",
+        "self_declaration_pending",
+        &[
+            ("systolic", "140"),
+            ("diastolic", "80"),
+            (
+                "remote_escalation_reason",
+                "'血圧が平時の値の許容幅を超えている'",
+            ),
+        ],
+    )
+    .await;
+    let s = send(
+        &app,
+        "PUT",
+        &format!("/api/tenko/sessions/{id}/self-declaration"),
+        t,
+        Some(json!({ "illness": false, "fatigue": false, "sleep_deprivation": false })),
+    )
+    .await
+    .json();
+    assert_eq!(
+        (
+            s["status"].clone(),
+            s["self_declaration"].clone(),
+            s["safety_judgment"].clone()
+        ),
+        (json!("medical_pending"), Value::Null, Value::Null)
+    );
+}
