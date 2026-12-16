@@ -121,7 +121,17 @@ pub const DRIVER_ESCALATE_BY_NAME: &str = "乗務員 (遠隔点呼へ移行を�
 pub const VITAL_ITEMS: [&str; 3] = ["systolic", "diastolic", "temperature"];
 
 /// 乗務員がキオスクの「最初からやり直す」で取り消した点呼の取消理由。この理由の取消だけ予定を未消費に戻す
-/// ([`sql::RELEASE_SCHEDULE`])。alc-app の `web/app/components/TenkoKiosk.vue:461` の `RESTART_CANCEL_REASON` と
+/// ([`sql::RELEASE_SCHEDULE`])。
+///
+/// 根拠: 国土交通省「業務前自動点呼機器及び業務後自動点呼機器の要件 よくある質問とその回答（FAQ）」
+/// <https://www.mlit.go.jp/jidosha/content/001914318.pdf> p.11 の Q「自動点呼機器の判断以外（例：運転者自身の意思）に
+/// 基づいて点呼を『中断』した場合、その時点から『再開』できますか。（2025/10/6 更新）」。回答の要点:
+/// - その時点から再開はできず、点呼を初めからやり直す (だから同じ予定でやり直せるよう、予定を未消費に戻す)
+/// - やり直した点呼の記録は、やり直す前の点呼の記録に上書きして問題ない
+/// - ただし、やり直す前の点呼が自動点呼機器の判断 (体温・血圧の異常値、疾病・疲労・睡眠不足などの報告) や
+///   機器の故障・不具合で中断されていた場合は別途記録する (だから中断した親の点呼は消さずに残す)
+///
+/// alc-app の `web/app/components/TenkoKiosk.vue:461` の `RESTART_CANCEL_REASON` と
 /// それを固定するテスト `web/tests/components/TenkoKiosk.test.ts:918` と同じ文字列 (変えるなら 3 か所とも)
 pub const RESTART_CANCEL_REASON: &str = "乗務員が最初からやり直した";
 
@@ -487,21 +497,25 @@ pub mod sql {
          VALUES ($1, $2, $3, '開発用', NOW(), \
          CASE WHEN $3 = 'pre_operation' THEN '開発用の点呼 (予定なしで開始)' END) RETURNING id";
 
-    /// 予定の消費。$1 id / $2 tenant_id
+    /// 予定の消費。$1 id / $2 tenant_id。未消費の予定だけを消費する (0 行 = 開始が重なり、ほかの点呼が先に消費した。
+    /// 呼び手は 409 にする。[`SCHEDULE_UNCONSUMED`] の読みと間が空くため)
     pub const CONSUME_SCHEDULE: &str =
         "UPDATE alc_api.tenko_schedules SET consumed = TRUE, updated_at = NOW() \
-         WHERE id = $1 AND tenant_id = $2";
+         WHERE id = $1 AND tenant_id = $2 AND consumed = FALSE";
 
     /// 乗務員のやり直しで取り消した点呼の予定を未消費に戻す。$1 session_id / $2 tenant_id
     /// (`tenko_sessions.schedule_id` は残るので、取り消した点呼と予定の結び付きは点呼の側に残る)。
     /// 予定の消費は今生きている点呼を指す (子の点呼を作ると [`MOVE_CONSUMED_BY`] で子へ付け替える) ので、
-    /// 子のやり直しでも戻り、中断のまま残った親を取り消しても予定は動かない
+    /// 子のやり直しでも戻り、中断のまま残った親を取り消しても予定は動かない。戻す根拠 (国土交通省の自動点呼の FAQ。
+    /// やり直しは初めから・前の記録は上書きしてよい) は [`super::RESTART_CANCEL_REASON`]
     pub const RELEASE_SCHEDULE: &str =
         "UPDATE alc_api.tenko_schedules SET consumed = FALSE, consumed_by_session_id = NULL, updated_at = NOW() \
          WHERE consumed_by_session_id = $1 AND tenant_id = $2";
 
     /// 中断した点呼 (親) の続きの子を作ったら、予定の消費を親から子へ付け替える ([`CREATE_CHILD`] と同じ transaction)。
-    /// 予定を使っている点呼 = 今生きている点呼にそろえる。$1 子の id / $2 親の id / $3 tenant_id
+    /// 予定を使っている点呼 = 今生きている点呼にそろえる。$1 子の id / $2 親の id / $3 tenant_id。
+    /// 親の点呼は付け替えた後も中断のまま記録として残す (機器の判断で中断した前の点呼は別途記録が要る。
+    /// 国土交通省の自動点呼の FAQ。[`super::RESTART_CANCEL_REASON`])
     pub const MOVE_CONSUMED_BY: &str =
         "UPDATE alc_api.tenko_schedules SET consumed_by_session_id = $1, updated_at = NOW() \
          WHERE tenant_id = $3 AND consumed_by_session_id = $2";
@@ -1760,11 +1774,22 @@ async fn start_handler(
                                 ));
                             }
                         }
-                        tx.execute_typed(
-                            sql::CONSUME_SCHEDULE,
-                            &[(&sid, Type::UUID), (&tenant_id, Type::UUID)],
-                        )
-                        .await?;
+                        let consumed = tx
+                            .execute_typed(
+                                sql::CONSUME_SCHEDULE,
+                                &[(&sid, Type::UUID), (&tenant_id, Type::UUID)],
+                            )
+                            .await?;
+                        // 未消費を読んだ後に、重なった開始が先に予定を消費した (二重消費しない)
+                        if consumed == 0 {
+                            return Ok(Flow::Api((
+                                StatusCode::CONFLICT,
+                                Json(json!({
+                                    "error": "schedule_already_consumed",
+                                    "message": "この予定はほかの点呼で使われています",
+                                })),
+                            )));
+                        }
                         (
                             row.get::<_, String>(1),
                             AUTO,
