@@ -6967,13 +6967,10 @@ async fn driver_restart_cancel_releases_schedule() {
     assert_eq!(schedule_consumption(sch).await, (true, Some(second)));
 }
 
-/// 予定から始めた点呼 P を中断 → 運行管理者が再開 → キオスクで続きの子 C を作る。→ (P, C)。
-/// 子を作ると予定の消費は P から C へ付け替わる
-async fn scheduled_parent_and_child(app: &App, t: Uuid, emp: Uuid, sch: Uuid) -> (Uuid, Uuid) {
-    let got = start_scheduled(app, t, sch, emp).await;
-    assert_eq!(got.status, 201);
-    let parent: Uuid = got.json()["id"].as_str().unwrap().parse().unwrap();
-    let u = |step: &str| format!("/api/tenko/sessions/{parent}/{step}");
+/// 点呼 `from` を中断 → 運行管理者が再開 → キオスクで続きの子を作る。→ 子の id。
+/// 子を作ると予定の消費は `from` から子へ付け替わる
+async fn resume_into_child(app: &App, t: Uuid, emp: Uuid, sch: Uuid, from: Uuid) -> Uuid {
+    let u = |step: &str| format!("/api/tenko/sessions/{from}/{step}");
     let reason = || Some(json!({ "reason": "体調", "resumed_by_name": "運行 太郎" }));
     let i = send_h(app, "POST", &u("interrupt"), t, &admin_headers(), reason()).await;
     assert_eq!(
@@ -6999,15 +6996,26 @@ async fn scheduled_parent_and_child(app: &App, t: Uuid, emp: Uuid, sch: Uuid) ->
     let c = c.json();
     assert_eq!(
         (c["parent_session_id"].clone(), c["schedule_id"].clone()),
-        (json!(parent), json!(sch))
+        (json!(from), json!(sch))
     );
     let child: Uuid = c["id"].as_str().unwrap().parse().unwrap();
     assert_eq!(schedule_consumption(sch).await, (true, Some(child)));
+    child
+}
+
+/// 予定から始めた点呼 P を中断 → 運行管理者が再開 → キオスクで続きの子 C を作る。→ (P, C)。
+/// 子を作ると予定の消費は P から C へ付け替わる
+async fn scheduled_parent_and_child(app: &App, t: Uuid, emp: Uuid, sch: Uuid) -> (Uuid, Uuid) {
+    let got = start_scheduled(app, t, sch, emp).await;
+    assert_eq!(got.status, 201);
+    let parent: Uuid = got.json()["id"].as_str().unwrap().parse().unwrap();
+    let child = resume_into_child(app, t, emp, sch, parent).await;
     (parent, child)
 }
 
 // 中断から再開した子の点呼を「最初からやり直す」で取り消しても、予定を未消費に戻す (子を作るときに予定の消費を
-// 子へ付け替えるので、子の id で戻せる)。親の中断の点呼には触らない (運行管理者の確認待ちに残る)。同じ予定で新しく始められる
+// 子へ付け替えるので、子の id で戻せる)。親の中断の点呼には触らない (中断のまま記録として残る。子のある親は
+// 未確認一覧・再開候補から外れる)。同じ予定で新しく始められる
 #[tokio::test]
 async fn driver_restart_cancel_of_child_releases_schedule() {
     let app = app().await;
@@ -7046,6 +7054,105 @@ async fn restart_cancel_of_stale_parent_keeps_new_consumer() {
 
     cancel(&app, t, &parent.to_string(), "乗務員が最初からやり直した").await;
     assert_eq!(schedule_consumption(sch).await, (true, Some(next)));
+}
+
+// 子が生きている間に、中断のまま残った親をやり直しの理由で取り消しても、予定は子の消費のまま
+#[tokio::test]
+async fn restart_cancel_of_parent_keeps_live_child_consumer() {
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "やり直し 四郎").await;
+    bp_history(t, emp, 10).await;
+    let sch = schedule(t, emp, "pre_operation", Some("安全運転")).await;
+    let (parent, child) = scheduled_parent_and_child(&app, t, emp, sch).await;
+
+    cancel(&app, t, &parent.to_string(), "乗務員が最初からやり直した").await;
+    assert_eq!(schedule_consumption(sch).await, (true, Some(child)));
+}
+
+// 親 → 子 → 孫と続けると予定の消費は孫へ付け替わり、孫のやり直しの取消で未消費に戻る
+#[tokio::test]
+async fn driver_restart_cancel_of_grandchild_releases_schedule() {
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "やり直し 五郎").await;
+    bp_history(t, emp, 10).await;
+    let sch = schedule(t, emp, "pre_operation", Some("安全運転")).await;
+    let (_parent, child) = scheduled_parent_and_child(&app, t, emp, sch).await;
+    let grandchild = resume_into_child(&app, t, emp, sch, child).await;
+
+    cancel(
+        &app,
+        t,
+        &grandchild.to_string(),
+        "乗務員が最初からやり直した",
+    )
+    .await;
+    assert_eq!(schedule_consumption(sch).await, (false, None));
+    assert_eq!(session_status(child).await, "interrupted");
+}
+
+// 同じ予定の開始が重なったとき、後から予定を消費しようとした方は 409 (二重消費しない)。
+// 開始が未消費を読んだ後、予定の消費の UPDATE を別の transaction の行ロックで待たせ、その間に消費を確定させる
+#[tokio::test]
+async fn concurrent_start_on_same_schedule_conflicts() {
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "二重 六郎").await;
+    bp_history(t, emp, 10).await;
+    let sch = schedule(t, emp, "pre_operation", Some("安全運転")).await;
+
+    let mut locker = admin().await;
+    let lock = locker.transaction().await.unwrap();
+    lock.execute(
+        "UPDATE alc_api.tenko_schedules SET consumed = TRUE WHERE id = $1",
+        &[&sch],
+    )
+    .await
+    .unwrap();
+    let watcher = admin().await;
+    let release = async {
+        // 開始の予定の消費が行ロックで待つまで待ってから確定させる
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let waiting: i64 = watcher
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
+                     AND query LIKE '%tenko_schedules SET consumed = TRUE%' \
+                     AND pid <> pg_backend_pid()",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting > 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "開始が予定の消費で待たない"
+            );
+            tokio::task::yield_now().await;
+        }
+        lock.commit().await.unwrap();
+    };
+    let (got, ()) = tokio::join!(start_scheduled(&app, t, sch, emp), release);
+    assert_eq!(
+        (got.status, got.json()["error"].clone()),
+        (409, json!("schedule_already_consumed"))
+    );
+    // 二重に始まっていない (この点呼の行は作られず、予定は先に消費した側のまま)
+    assert_eq!(schedule_consumption(sch).await, (true, None));
+    let sessions: i64 = admin()
+        .await
+        .query_one(
+            "SELECT count(*) FROM alc_api.tenko_sessions WHERE schedule_id = $1",
+            &[&sch],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(sessions, 0);
 }
 
 // やり直し以外の理由の取消は、今までどおり予定を消費したまま (同じ予定ではもう始められない)
