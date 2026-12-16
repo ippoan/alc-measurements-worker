@@ -690,8 +690,13 @@ async fn test_carins_broken_expiry_still_records() {
         "照合に失敗しても番号は保存し、期限と matched_by は NULL"
     );
     assert_eq!(counts(tenant).await, (2, 2));
-    // ログは段と SQLSTATE だけ (to_date の範囲外。番号を出さない)
-    let logs = app.logs();
+    // ログは段と SQLSTATE だけ (to_date の範囲外。番号を出さない)。完了のイベントの渡し先が無い行 (テストの app は
+    // binding を持たない) は除く
+    let logs: Vec<String> = app
+        .logs()
+        .into_iter()
+        .filter(|l| l != "measurements: tenko webhook skipped: no binding")
+        .collect();
     assert_eq!(logs.len(), 1, "{logs:?}");
     assert!(
         logs[0].starts_with("measurements: carins lookup failed: body (22")
@@ -1562,7 +1567,24 @@ async fn test_put_it_tenko_fires_pending_once() {
     let dev = start(true).await;
     let b = completed_body("pass", "2026-11-17T23:30:00Z", true, None, Some("IT点呼"));
     put(dev, b, true).await;
-    assert_eq!(tenko.requests().len(), 1);
+    // 着信は渡さない。代わりに検知の中止は取消 (mail: false)・通常点呼は完了を渡す (dev端末は何も渡さない。Refs alc-app#1088)
+    let rest: Vec<Value> = tenko.requests()[1..]
+        .iter()
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .collect();
+    let kinds: Vec<&str> = rest
+        .iter()
+        .map(|v| v["event_type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, vec!["tenko_cancelled", "tenko_completed"]);
+    assert_eq!(rest[0]["payload"]["mail"], serde_json::json!(false));
+    assert_eq!(
+        rest[0]["payload"]["data"]["cancel_reason"],
+        "アルコール検知"
+    );
+    assert_eq!(rest[1]["payload"].get("mail"), None);
+    assert_eq!(rest[1]["payload"]["data"]["tenko_method"], "通常点呼");
+    assert_eq!(rest[1]["payload"]["data"]["employee_name"], "着信 四郎");
 }
 
 #[tokio::test]

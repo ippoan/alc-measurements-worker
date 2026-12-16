@@ -17,6 +17,7 @@ use tokio_postgres::types::Type;
 use tokio_postgres::Error;
 use uuid::Uuid;
 
+use super::events::{cancelled, Mail};
 use super::fire::Event;
 use super::flow::{fetch, one};
 use super::record::{
@@ -72,7 +73,7 @@ fn next_status(cancelled: bool, tenko_type: &str) -> Option<&'static str> {
     }
 }
 
-/// 段を進めて、検知なら記録と webhook を作る。`cancel_reason` は [`advance`] が [`status_for_result`] で 1 回だけ決めたもの
+/// 段を進めて、検知なら記録と webhook (`alcohol_detected`・`mail: false` の取消・記録が書けなければ機器故障) を作る。`cancel_reason` は [`advance`] が [`status_for_result`] で 1 回だけ決めたもの
 #[allow(clippy::too_many_arguments)]
 async fn apply(
     tx: &TenantTx<'_>,
@@ -84,7 +85,7 @@ async fn apply(
     value: Option<f64>,
     at: DateTime<Utc>,
     log: &LogSink,
-) -> Result<(TenkoSession, Option<Event>), Error> {
+) -> Result<(TenkoSession, Vec<Event>), Error> {
     let is_fail = next == "cancelled";
     let completed_at = is_fail.then_some(at);
     // 値の置き場はセッションが指す測定 1 つ。付け替える前に、前の測定の体温・血圧を新しい測定へ揃える
@@ -113,10 +114,12 @@ async fn apply(
     )
     .await?;
     if !is_fail {
-        return Ok((s, None));
+        return Ok((s, Vec::new()));
     }
-    record_or_log(tx, &s, log).await?;
+    let failure = record_or_log(tx, &s, log).await?;
     let name = employee_name(tx, s.tenant_id, s.employee_id).await?;
+    // 中止の取消は同じ出来事 (検知) のメールを alcohol_detected が出すので mail: false
+    let cancel = cancelled(&s, name.clone(), at, Mail::Off);
     let payload = json!({
         "event": "alcohol_detected",
         "timestamp": at,
@@ -131,7 +134,11 @@ async fn apply(
             "tenko_type": s.tenko_type,
         }
     });
-    Ok((s, Some(Event::new("alcohol_detected", payload))))
+    let events = std::iter::once(Event::new("alcohol_detected", payload))
+        .chain(Some(cancel))
+        .chain(failure)
+        .collect();
+    Ok((s, events))
 }
 
 /// 測定の保存に付いた点呼セッションを押さえる (測定の UPDATE の前に呼ぶ)。
@@ -154,7 +161,7 @@ pub async fn lock_for_measurement(
 }
 
 /// 保存した測定の行で段を進める ([`lock_for_measurement`] が押さえたセッション)。進めたセッション (進めなかったら元のまま) と、
-/// 検知なら webhook を返す。
+/// 検知なら webhook (`alcohol_detected` と `mail: false` の取消) を返す。
 ///
 /// 進めないのは: 測定が未完了・この測定で既に進めた (再送)・結果が点呼にならない (`error` / 無し。本人確認済みのまま残り、
 /// 測り直せる)・種別が業務前・業務後でない・区切りの中で失敗した (ログ 1 行。測定の保存は残す)
@@ -164,18 +171,18 @@ pub async fn advance(
     m: &Measurement,
     at: DateTime<Utc>,
     log: &LogSink,
-) -> (TenkoSession, Option<Event>) {
+) -> (TenkoSession, Vec<Event>) {
     if m.status != "completed" || cur.status != ALCOHOL_STATUS {
-        return (cur, None);
+        return (cur, Vec::new());
     }
     let result = m.result.as_deref();
     let (Some(result), Some((closed, cancel_reason))) =
         (result, status_for_result(result, m.alcohol_level))
     else {
-        return (cur, None);
+        return (cur, Vec::new());
     };
     let Some(next) = next_status(closed == "cancelled", &cur.tenko_type) else {
-        return (cur, None);
+        return (cur, Vec::new());
     };
     let body = apply(
         tx,
@@ -192,7 +199,7 @@ pub async fn advance(
         Ok(done) => done,
         Err(stage) => {
             log(&format!("measurements: tenko alcohol failed: {stage}"));
-            (cur, None)
+            (cur, Vec::new())
         }
     }
 }

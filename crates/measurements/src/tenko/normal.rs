@@ -22,6 +22,7 @@ use tokio_postgres::types::Type;
 use tokio_postgres::Error;
 use uuid::Uuid;
 
+use super::events::{close_event, Mail};
 use super::fire::Event;
 use super::record::{
     employee_name, in_savepoint, status_for_result, write_record, Savepoint, TenkoSession,
@@ -269,27 +270,37 @@ pub fn pending_event(kind: &'static str, s: &TenkoSession, employee_name: Option
 
 /// 点呼セッションを作ってその id を返す。作られなかったとき (記録済みの再送、または結果が点呼にならない測定) は、
 /// 同じ測定に既にある session の id を引き直す (rust の `record_or_existing_session_id`)。
-/// 判定待ちの IT点呼 を今回作ったときだけ、着信の知らせ ([`pending_event`] の [`IT_TENKO_PENDING`]) も返す
+/// 今回作ったときだけイベントも返す: 判定待ちの IT点呼 は着信の知らせ ([`pending_event`] の [`IT_TENKO_PENDING`])、
+/// 完了は `tenko_completed`、検知の中止は `tenko_cancelled` (`mail: false`。検知のメールはアルコール検知メールが出す)
 pub(crate) async fn record_or_existing_session_id(
     tx: &TenantTx<'_>,
     m: &Measurement,
     input: &NormalTenkoInput,
     log: &LogSink,
-) -> Result<(Option<Uuid>, Option<Event>), Error> {
+) -> Result<(Option<Uuid>, Vec<Event>), Error> {
     match record(tx, m, input, log).await? {
         Some(session) => {
-            let event = if session.tenko_method == TENKO_METHOD_IT
-                && session.status == super::flow::JUDGMENT_PENDING
-            {
-                let name = employee_name(tx, session.tenant_id, session.employee_id).await?;
-                Some(pending_event(IT_TENKO_PENDING, &session, name))
-            } else {
-                None
-            };
-            Ok((Some(session.id), event))
+            let name = employee_name(tx, session.tenant_id, session.employee_id).await?;
+            Ok((Some(session.id), created_events(&session, name)))
         }
-        None => Ok((existing_session_id(tx, m.tenant_id, m.id).await?, None)),
+        None => Ok((
+            existing_session_id(tx, m.tenant_id, m.id).await?,
+            Vec::new(),
+        )),
     }
+}
+
+/// 今回作った通常点呼・IT点呼のイベント ([`record_or_existing_session_id`])。時刻は閉じた時刻 (判定待ちは開始)
+pub fn created_events(session: &TenkoSession, name: Option<String>) -> Vec<Event> {
+    if session.tenko_method == TENKO_METHOD_IT && session.status == super::flow::JUDGMENT_PENDING {
+        return vec![pending_event(IT_TENKO_PENDING, session, name)];
+    }
+    let Some(at) = session.completed_at.or(session.started_at) else {
+        return Vec::new();
+    };
+    close_event(session, name, at, Mail::Off)
+        .into_iter()
+        .collect()
 }
 
 /// 通常点呼の印が付いた「完了した測定」から、点呼セッションと点呼記録を作る (rust の `record_as_tenko_if_marked`)。
@@ -299,16 +310,16 @@ pub(crate) async fn record_or_existing_session_id(
 ///
 /// 戻り値は点呼セッションの id (Refs ippoan/alc-app#387): 今回作ったもの、または同じ測定に既にあるもの (再送)。
 /// 印が無い・結果が点呼にならない・記録に失敗したときは `None`。
-/// 2 つ目は IT点呼 の着信の知らせ (判定待ちの IT点呼 を今回作ったときだけ。記録に失敗したら `None`)
+/// 2 つ目はイベント (今回作ったときだけ。[`record_or_existing_session_id`]。記録に失敗したら空)
 pub async fn record_as_tenko_if_marked(
     tx: &TenantTx<'_>,
     m: &Measurement,
     record_as_tenko: bool,
     input: &NormalTenkoInput,
     log: &LogSink,
-) -> (Option<Uuid>, Option<Event>) {
+) -> (Option<Uuid>, Vec<Event>) {
     if !record_as_tenko || m.status != "completed" {
-        return (None, None);
+        return (None, Vec::new());
     }
     let body = record_or_existing_session_id(tx, m, input, log);
     in_savepoint(tx, &SP_TENKO, body)
@@ -317,7 +328,7 @@ pub async fn record_as_tenko_if_marked(
             log(&format!(
                 "measurements: normal tenko record failed: {stage}"
             ));
-            (None, None)
+            (None, Vec::new())
         })
 }
 
@@ -364,5 +375,36 @@ mod tests {
         assert_eq!(remote.payload["data"]["employee_name"], "");
         assert_eq!(remote.payload["timestamp"], it.payload["timestamp"]);
         assert_eq!(remote.payload["data"]["location"], "本社");
+    }
+
+    #[test]
+    fn created_events_by_status() {
+        let mut s = super::super::record::tests::sample_session();
+        // 通常点呼の完了は tenko_completed (メールあり)
+        let e = created_events(&s, None);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].event_type, "tenko_completed");
+        assert_eq!(e[0].payload.get("mail"), None);
+        assert_eq!(e[0].payload["data"]["tenko_method"], "通常点呼");
+        // 検知の中止は tenko_cancelled (mail: false。検知のメールはアルコール検知メール)
+        s.status = "cancelled".into();
+        s.cancel_reason = Some("アルコール検知".into());
+        let e = created_events(&s, None);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].event_type, "tenko_cancelled");
+        assert_eq!(e[0].payload["mail"], json!(false));
+        assert_eq!(e[0].payload["data"]["cancel_reason"], "アルコール検知");
+        // 判定待ちの IT点呼 は着信だけ (完了は判定で出す)
+        s.status = "judgment_pending".into();
+        s.tenko_method = TENKO_METHOD_IT.into();
+        s.completed_at = None;
+        let e = created_events(&s, None);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].event_type, IT_TENKO_PENDING);
+        // 時刻が無い行 (作った点呼には無い) は出さない
+        s.tenko_method = TENKO_METHOD_NORMAL.into();
+        s.status = "completed".into();
+        s.started_at = None;
+        assert!(created_events(&s, None).is_empty());
     }
 }

@@ -48,18 +48,29 @@ pub struct PendingFire {
 impl PendingFire {
     /// 渡すものが無い・dev端末の要求・binding が無い (`ALC_TENKO` を持たない環境) なら `None`
     pub fn new(state: &AppState, tenant_id: Uuid, dev: bool, events: Vec<Event>) -> Option<Self> {
+        Self::with(state.tenko.clone(), &state.log, tenant_id, dev, events)
+    }
+
+    /// [`Self::new`] の `AppState` を持たない口 (定時実行の見回り。binding とログだけ渡す)
+    pub fn with(
+        service: Option<SharedService>,
+        log: &LogSink,
+        tenant_id: Uuid,
+        dev: bool,
+        events: Vec<Event>,
+    ) -> Option<Self> {
         if dev || events.is_empty() {
             return None;
         }
-        let Some(service) = state.tenko.clone() else {
-            (state.log)("measurements: tenko webhook skipped: no binding");
+        let Some(service) = service else {
+            log("measurements: tenko webhook skipped: no binding");
             return None;
         };
         Some(Self {
             service,
             tenant_id,
             events,
-            log: Arc::clone(&state.log),
+            log: Arc::clone(log),
         })
     }
 

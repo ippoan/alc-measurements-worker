@@ -30,6 +30,7 @@ use uuid::Uuid;
 
 use crate::measurements::VALID_TENKO_METHODS;
 use crate::models::Measurement;
+use crate::service::SharedService;
 use crate::tenko::fire::{Event, PendingFire};
 use crate::tenko::{existing_session, record_or_existing_session_id, NormalTenkoInput};
 use crate::{set_device_dev, AppState, LogSink};
@@ -77,7 +78,7 @@ pub enum Confirmed {
 impl TxOutput for Confirmed {}
 
 /// 測定 `id` の点呼の記録を `tenko_method` で確定する (tenant_tx + dev の印。確定の口と見回りが同じものを使う)。
-/// 2 つ目は IT点呼 の着信の知らせ (判定待ちの IT点呼 を今回作ったときだけ)
+/// 2 つ目はイベント (今回作ったときだけ。IT点呼 の着信・通常点呼の完了・検知の中止。[`record_or_existing_session_id`])
 pub async fn confirm(
     pg: &mut PgClient,
     tenant_id: Uuid,
@@ -85,7 +86,7 @@ pub async fn confirm(
     id: Uuid,
     tenko_method: String,
     log: LogSink,
-) -> Result<(Confirmed, Option<Event>), Error> {
+) -> Result<(Confirmed, Vec<Event>), Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             set_device_dev(tx, dev).await?;
@@ -93,7 +94,7 @@ pub async fn confirm(
                 .query_typed_opt(sql::STATUS, &[(&id, Type::UUID), (&tenant_id, Type::UUID)])
                 .await?
             else {
-                return Ok((Confirmed::NotFound, None));
+                return Ok((Confirmed::NotFound, Vec::new()));
             };
             let pending: Option<serde_json::Value> = status.get(1);
             if status.get::<_, String>(0) != "completed" {
@@ -102,7 +103,7 @@ pub async fn confirm(
                         error: "measurement_not_completed",
                         tenko_method: None,
                     },
-                    None,
+                    Vec::new(),
                 ));
             }
             let claimed = tx
@@ -111,7 +112,7 @@ pub async fn confirm(
                     &[(&id, Type::UUID), (&tenant_id, Type::UUID)],
                 )
                 .await?;
-            let mut event = None;
+            let mut event = Vec::new();
             if let Some(row) = claimed {
                 let m = Measurement::from_row(&row);
                 // 入力は PUT が書いた JSON (行は FOR UPDATE で押さえてあるので、取った値と同じ)。
@@ -176,7 +177,7 @@ pub async fn confirm_tenko(
     match confirmed {
         Confirmed::NotFound => Err(StatusCode::NOT_FOUND),
         Confirmed::Recorded(session_id) => {
-            let fire = PendingFire::new(&state, tenant_id, dev, event.into_iter().collect());
+            let fire = PendingFire::new(&state, tenant_id, dev, event);
             Ok((
                 fire.map(Extension),
                 Json(json!({
@@ -211,8 +212,13 @@ pub struct SweepSummary {
 }
 
 /// 確定待ちのまま 2 分を過ぎた測定を、1 件ずつ (その測定のテナントと dev の軸で) `通常点呼` で確定する。
-/// 1 件の失敗で残りを止めない。一覧が取れなければ `None`
-pub async fn sweep(pg: &mut PgClient, log: &LogSink) -> Option<SweepSummary> {
+/// 1 件の失敗で残りを止めない。一覧が取れなければ `None`。確定で作った点呼のイベントは `tenko` (Service Binding `ALC_TENKO`)
+/// へ 1 件ずつ渡す ([`PendingFire`]。届かなくても見回りは続ける)
+pub async fn sweep(
+    pg: &mut PgClient,
+    log: &LogSink,
+    tenko: Option<SharedService>,
+) -> Option<SweepSummary> {
     // 一覧は関数 (SECURITY DEFINER) がテナントをまたいで引く。kit にテナント無しの transaction の口は無いので nil で開く
     let listed = pg
         .tenant_tx(Uuid::nil(), move |tx| {
@@ -248,7 +254,13 @@ pub async fn sweep(pg: &mut PgClient, log: &LogSink) -> Option<SweepSummary> {
     for (tenant_id, id, dev) in pending {
         let method = SWEEP_METHOD.to_owned();
         match confirm(pg, tenant_id, dev, id, method, log.clone()).await {
-            Ok((Confirmed::Recorded(_), _)) => summary.confirmed += 1,
+            Ok((Confirmed::Recorded(_), events)) => {
+                summary.confirmed += 1;
+                // 確定で作った点呼のイベント (完了・検知の中止) は確定の口と同じ口で渡す (dev の測定は渡さない)
+                if let Some(fire) = PendingFire::with(tenko.clone(), log, tenant_id, dev, events) {
+                    fire.send().await;
+                }
+            }
             Ok(_) => summary.skipped += 1,
             Err(e) => {
                 log(&format!(

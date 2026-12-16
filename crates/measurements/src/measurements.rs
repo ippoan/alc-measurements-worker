@@ -254,7 +254,7 @@ pub async fn create(
     input: CreateMeasurement,
     device_id: Option<String>,
     log: LogSink,
-) -> Result<(Measurement, bool), Error> {
+) -> Result<(Measurement, bool, Vec<Event>), Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             set_device_dev(tx, dev).await?;
@@ -285,7 +285,7 @@ pub async fn create(
             // INSERT なので旧値は無い (新が 0 より上なら検知メールを送る)
             let alert = should_alert(None, m.alcohol_level);
             // POST は点呼方法・本人確認の方法を受けない (従来どおり通常点呼・記録なし)。点呼セッションの id も返さない
-            // (通常点呼なので IT点呼 の着信の知らせも出ない)
+            // (通常点呼なので IT点呼 の着信の知らせも出ない。作った点呼の完了・検知の中止のイベントは渡す)
             let tenko = NormalTenkoInput {
                 tenko_type: input.tenko_type,
                 tenko_method: None,
@@ -293,8 +293,9 @@ pub async fn create(
                 carins_cert_no: input.carins_cert_no,
                 carins_vehicle_id: input.carins_vehicle_id,
             };
-            record_as_tenko_if_marked(tx, &m, input.record_as_tenko, &tenko, &log).await;
-            Ok((m, alert))
+            let (_, events) =
+                record_as_tenko_if_marked(tx, &m, input.record_as_tenko, &tenko, &log).await;
+            Ok((m, alert, events))
         })
     })
     .await
@@ -318,15 +319,15 @@ pub enum Updated {
     /// `tenko_session_id` のセッションが無い・乗務員が違う・進められない status (409。何も書いていない)
     SessionMismatch,
     /// 保存した。点呼の webhook (アルコール検知) か IT点呼 の着信の知らせがあれば応答の後に渡す
-    Saved(Box<UpdatedMeasurement>, Triggers, Option<Event>),
+    Saved(Box<UpdatedMeasurement>, Triggers, Vec<Event>),
 }
 
 /// transaction の中の結果 (測定・(点呼セッションの id, 確定待ち, IT点呼 の着信)・通知の条件・(進めたセッション, webhook))
 type Saved = (
     Measurement,
-    (Option<Uuid>, bool, Option<Event>),
+    (Option<Uuid>, bool, Vec<Event>),
     Triggers,
-    Option<(TenkoSession, Option<Event>)>,
+    Option<(TenkoSession, Vec<Event>)>,
 );
 
 pub async fn update(
@@ -617,7 +618,7 @@ async fn update_measurement(
         Updated::NotFound => return Err(StatusCode::NOT_FOUND),
         Updated::SessionMismatch => return Err(StatusCode::CONFLICT),
     };
-    let fire = PendingFire::new(&state, tenant_id, dev, event.into_iter().collect());
+    let fire = PendingFire::new(&state, tenant_id, dev, event);
     // 保存は commit 済み。宛先は lock を持ったまま引き、写真の読みと送信は応答の後 (Worker の wait_until)
     let m = &updated.measurement;
     let outbox = alert::prepare(&state, &mut pg, tenant_id, dev, triggers.alert, m).await;
@@ -642,6 +643,7 @@ async fn create_measurement(
     (
         StatusCode,
         Option<Extension<PendingAlert>>,
+        Option<Extension<PendingFire>>,
         Json<Measurement>,
     ),
     StatusCode,
@@ -654,12 +656,18 @@ async fn create_measurement(
 
     let dev = dev.get();
     let mut pg = state.pg.lock().await;
-    let (m, alert) = create(&mut pg, tenant_id, dev, body, device_id, state.log.clone())
+    let (m, alert, events) = create(&mut pg, tenant_id, dev, body, device_id, state.log.clone())
         .await
         .map_err(|e| state.db_fail("measurement create", &e))?;
     let outbox = alert::prepare(&state, &mut pg, tenant_id, dev, alert, &m).await;
     let pending = PendingAlert::new(&state, tenant_id, outbox, m.face_photo_url.as_deref());
-    Ok((StatusCode::CREATED, pending.map(Extension), Json(m)))
+    let fire = PendingFire::new(&state, tenant_id, dev, events);
+    Ok((
+        StatusCode::CREATED,
+        pending.map(Extension),
+        fire.map(Extension),
+        Json(m),
+    ))
 }
 
 async fn list_measurements(

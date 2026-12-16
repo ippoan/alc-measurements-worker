@@ -15,7 +15,7 @@
 //!   書き換え不可)。自動で中止した記録にも、後から入れた判定と代替措置が残り、判定の履歴になる。記録がまだ無ければ足さない
 //! - **従事できない (`ng`) は理由と代替措置が必須** (業務前 二十 タ。無い・空白だけなら 400)
 //! - **判定前の点呼方法が IT点呼 か遠隔点呼なら、判定の結果 ([`TENKO_JUDGED`]) を知らせる** (上の 2 経路とも。OK も NG も。
-//!   409・400 では渡さない)。commit の後に [`super::fire::PendingFire`] で ippoan/alc-tenko-worker へ渡す (dev の要求は渡さない)
+//!   409・400 では渡さない)。判定待ちを閉じたときは点呼の完了 (`tenko_completed`) も渡す。commit の後に [`super::fire::PendingFire`] で ippoan/alc-tenko-worker へ渡す (dev の要求は渡さない)
 //!
 //! 血圧の記録が足りず対面点呼へ切り替えたセッションは、会った運行管理者の所属 ([`office_scope`]) で点呼の方法を決める。
 //! 点呼の営業所は車両で決まる。手で選んだ所属 (セッションの車両番号を車両マスタ `maintenance_vehicles` の登録番号と照合)
@@ -39,6 +39,7 @@ use serde_json::{json, Value};
 use tokio_postgres::types::Type;
 use uuid::Uuid;
 
+use super::events::{on_close, Mail};
 use super::fire::Event;
 use super::flow::{
     beyond_prod_manager, clean, fetch, is_in_person_switched, now, one, prod_manager_key, run, Arg,
@@ -423,8 +424,10 @@ async fn judgment_handler(
                     let judge =
                         append_record_judgment(tx, &s, &body, &reason, &alternative_measure)
                             .await?;
-                    let events =
+                    let mut events =
                         judged(tx, &cur, &s, judge, &reason, &alternative_measure, at).await?;
+                    // 判定待ちを閉じた = 点呼の完了 (OK も NG も completed)
+                    events.extend(on_close(tx, &s, at, Mail::On).await?);
                     return Ok(Flow::Session(Box::new(s), events));
                 }
                 let recorded: bool = tx

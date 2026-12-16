@@ -306,7 +306,7 @@ fn events(app: &App) -> Vec<(String, Value)> {
 }
 
 /// 業務前の自動点呼を最後まで通す: 予定の消費 → 医療 (血圧必須) → 自己申告と安全判定 → 日常点検 → 携行品 → アルコール → 指示の確認。
-/// 完了で記録 (record_data はセッションの JSON、hash はその SHA-256) を書き、webhook は積まない
+/// 完了で記録 (record_data はセッションの JSON、hash はその SHA-256) を書き、webhook は完了 (tenko_completed) だけ積む
 #[tokio::test]
 async fn pre_operation_auto_flow_writes_record() {
     let app = app().await;
@@ -545,7 +545,15 @@ async fn pre_operation_auto_flow_writes_record() {
         hash,
         &format!("{:x}", Sha256::digest(data.to_string().as_bytes()))
     );
-    assert!(events(&app).is_empty());
+    // 完了は tenko_completed を 1 件 (メールあり = mail の鍵なし。Refs alc-app#1088)
+    let ev = events(&app);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].0, "tenko_completed");
+    assert_eq!(ev[0].1.get("mail"), None);
+    assert_eq!(ev[0].1["data"]["session_id"], json!(id));
+    assert_eq!(ev[0].1["data"]["employee_name"], "点呼 一郎");
+    assert_eq!(ev[0].1["data"]["tenko_method"], "自動点呼");
+    assert_eq!(ev[0].1["data"]["completed_at"], done_json["completed_at"]);
 }
 
 /// 開発用の端末は予定なしでも `自動点呼` を名乗れば、その場で開発用の予定を作って自動点呼で始める。
@@ -943,11 +951,19 @@ async fn safety_judgment_interrupt_resume_and_cancel() {
     );
     assert_eq!(s["interrupted_at"], "2026-10-22T22:00:00Z");
     assert_eq!(records(id).await.len(), 1);
+    // 安全判定の不合格 (メール) と中断 (mail: false) の 2 件 (Refs alc-app#1088)
     let ev = events(&app);
+    assert_eq!(ev.len(), 2);
     assert_eq!(
         (ev[0].0.as_str(), ev[0].1["data"]["failed_items"].clone()),
+        ("safety_judgment_fail", json!(["systolic", "illness"]))
+    );
+    assert_eq!(ev[0].1.get("mail"), None);
+    assert_eq!(
+        (ev[1].0.as_str(), ev[1].1["data"]["failed_items"].clone()),
         ("tenko_interrupted", json!(["systolic", "illness"]))
     );
+    assert_eq!(ev[1].1["mail"], json!(false));
 
     // 管理者の再開: 理由が必須・管理者ログインか運行管理者の鍵が要る (キオスクの鍵は 401)・中断中だけ
     assert_eq!(
@@ -1542,6 +1558,11 @@ async fn daily_inspection_and_carrying_items() {
         ),
         ("inspection_ng", json!("ng"))
     );
+    // 中止の取消は mail: false (同じ出来事のメールは inspection_ng。Refs alc-app#1088)
+    assert_eq!(ev.len(), 2);
+    assert_eq!(ev[1].0, "tenko_cancelled");
+    assert_eq!(ev[1].1["mail"], json!(false));
+    assert_eq!(ev[1].1["data"]["cancel_reason"], "日常点検異常");
 
     // 携行品: 状態の検査と、マスタに無い (別のテナントの) 品目の名前は空
     let c = sess(
@@ -3101,7 +3122,20 @@ async fn record_failure_does_not_close() {
     assert_eq!((i.status, i.json()), (500, record_failed.clone()));
     assert_eq!(session_status(id).await, "daily_inspection_pending");
     assert_eq!(failures(id).await, want_failure);
-    assert!(events(&app).is_empty());
+    // 閉じなかった口は段のイベントを渡さず、記録した機器故障だけ渡す (取り消し・指示の確認・中断の 3 件。Refs alc-app#1088)
+    let ev = events(&app);
+    assert_eq!(ev.len(), 3, "{ev:?}");
+    for (kind, p) in &ev {
+        assert_eq!(kind, "equipment_failure");
+        assert_eq!(p.get("mail"), None);
+        assert_eq!(p["data"]["failure_type"], "measurement_recording_failed");
+        assert_eq!(p["data"]["description"], "点呼の記録を保存できませんでした");
+        assert_eq!(p["data"]["employee_name"], "記録 失敗");
+        assert_eq!(p["data"]["device_name"], Value::Null);
+        assert!(p["data"]["failure_id"].is_string());
+        assert!(p["data"]["detected_at"].is_string());
+    }
+    assert_eq!(ev[2].1["data"]["session_id"], json!(id));
 
     // 中断で終了 (業務前 二十 タの記録が書けなければ終えない。確認待ちに残る)
     let id = sess(
@@ -3192,6 +3226,20 @@ async fn record_failure_does_not_close() {
     assert_eq!(alc["status"], "cancelled");
     assert!(records(id).await.is_empty());
     assert_eq!(failures(id).await, want_failure);
+    // 中断で終了・運行報告・安全判定・日常点検 NG の 4 件の故障と、検知 (検知・取消・故障)
+    let kinds: Vec<String> = events(&app).into_iter().map(|(k, _)| k).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "equipment_failure",
+            "equipment_failure",
+            "equipment_failure",
+            "equipment_failure",
+            "alcohol_detected",
+            "tenko_cancelled",
+            "equipment_failure",
+        ]
+    );
 
     assert!(app
         .logs()
@@ -3479,10 +3527,13 @@ async fn judgment_closes_pending_and_writes_record() {
         hash,
         &format!("{:x}", Sha256::digest(data.to_string().as_bytes()))
     );
-    // 判定の結果を知らせる (NG も。判定した人の名前・理由・代替措置つき)
+    // 判定の結果を知らせる (NG も。判定した人の名前・理由・代替措置つき)。判定待ちを閉じたので完了も (Refs alc-app#1088)
     let ev = events(&app);
-    assert_eq!(ev.len(), 1);
+    assert_eq!(ev.len(), 2);
     assert_eq!(ev[0].0, "tenko_judged");
+    assert_eq!(ev[1].0, "tenko_completed");
+    assert_eq!(ev[1].1["data"]["tenko_method"], "遠隔点呼");
+    assert_eq!(ev[1].1["data"]["session_id"], json!(pre));
     assert_eq!(
         ev[0].1,
         json!({
@@ -3537,9 +3588,11 @@ async fn judgment_closes_pending_and_writes_record() {
         (json!("completed"), json!("it"))
     );
     assert_eq!(records(it).await[0].1, "IT点呼");
-    // 400 は知らせず、閉じた判定だけ 1 回 (OK・確認の方法つき)
+    // 400 は知らせず、閉じた判定だけ 1 回 (OK・確認の方法つき) と完了
     let ev = events(&app);
-    assert_eq!(ev.len(), 1);
+    assert_eq!(ev.len(), 2);
+    assert_eq!(ev[1].0, "tenko_completed");
+    assert_eq!(ev[1].1["data"]["tenko_method"], "IT点呼");
     let d = &ev[0].1["data"];
     assert_eq!(
         (
@@ -3579,7 +3632,9 @@ async fn judgment_closes_pending_and_writes_record() {
     .json();
     assert_eq!(ar["status"], "completed");
     assert_eq!(records(auto).await.len(), 1);
-    assert_eq!(events(&app)[0].0, "report_submitted");
+    let ev = events(&app);
+    let kinds: Vec<&str> = ev.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(kinds, vec!["report_submitted", "tenko_completed"]);
 
     // 記録が書けなければ判定ごと戻す (判定待ちのまま残り、押し直せる)
     let broken = sess(
@@ -3766,7 +3821,7 @@ async fn alcohol_detected_from_the_measurement() {
     assert_eq!(recs.len(), 1);
     assert_eq!(recs[0].0, "cancelled");
     let ev = events(&app);
-    assert_eq!(ev.len(), 1);
+    assert_eq!(ev.len(), 2);
     assert_eq!(ev[0].0, "alcohol_detected");
     assert_eq!(
         (
@@ -3776,6 +3831,26 @@ async fn alcohol_detected_from_the_measurement() {
             ev[0].1["data"]["employee_name"].clone(),
         ),
         (json!(t), json!(0.25), json!("over"), json!("検知 三郎"))
+    );
+    // 中止の取消も渡すが、同じ出来事のメールは alcohol_detected が出すので mail: false (Refs alc-app#1088)
+    assert_eq!(ev[0].1.get("mail"), None);
+    assert_eq!(ev[1].0, "tenko_cancelled");
+    assert_eq!(
+        ev[1].1,
+        json!({
+            "event": "tenko_cancelled",
+            "timestamp": "2026-10-22T22:00:00Z",
+            "tenant_id": t,
+            "data": {
+                "session_id": sid,
+                "employee_id": emp,
+                "employee_name": "検知 三郎",
+                "tenko_type": "post_operation",
+                "responsible_manager_name": s["responsible_manager_name"],
+                "cancel_reason": "アルコール検知",
+            },
+            "mail": false,
+        })
     );
     let mock = app.tenko.as_ref().unwrap();
     assert!(mock.requests().is_empty());
@@ -3935,7 +4010,11 @@ async fn normal_result_with_alcohol_value_is_detected() {
             json!(if detected { "over" } else { "normal" }),
             usize::from(detected),
             if detected {
-                vec![("alcohol_detected".to_owned(), json!("over"), json!(value))]
+                // 中止の取消も渡す (mail: false。同じ出来事のメールは alcohol_detected。Refs alc-app#1088)
+                vec![
+                    ("alcohol_detected".to_owned(), json!("over"), json!(value)),
+                    ("tenko_cancelled".to_owned(), Value::Null, Value::Null),
+                ]
             } else {
                 vec![]
             },
@@ -6695,10 +6774,16 @@ async fn temperature_over_tolerance_interrupts_then_manager_resume_stays_auto() 
         (json!("interrupted"), json!("自動点呼"), Value::Null)
     );
     assert_eq!(m["safety_judgment"]["failed_items"], json!(["temperature"]));
+    // 企業設定 ① 中断 (既定): 安全判定の不合格 (メール) + 中断 (mail: false) (Refs alc-app#1088)
     let ev = events(&app);
-    assert_eq!(ev.len(), 1);
-    assert_eq!(ev[0].0, "tenko_interrupted");
-    let d = &ev[0].1["data"];
+    assert_eq!(ev.len(), 2);
+    assert_eq!(ev[0].0, "safety_judgment_fail");
+    assert_eq!(ev[0].1.get("mail"), None);
+    assert_eq!(ev[0].1["data"]["failed_items"], json!(["temperature"]));
+    assert_eq!(ev[0].1["data"]["employee_name"], "体温 一郎");
+    assert_eq!(ev[1].0, "tenko_interrupted");
+    assert_eq!(ev[1].1["mail"], json!(false));
+    let d = &ev[1].1["data"];
     assert_eq!(
         (
             d["session_id"].clone(),
@@ -6760,7 +6845,7 @@ async fn temperature_over_tolerance_interrupts_then_manager_resume_stays_auto() 
             json!(["temperature"])
         )
     );
-    assert_eq!(events(&app)[0].0, "tenko_interrupted");
+    assert_eq!(events(&app)[1].0, "tenko_interrupted");
     // 測り直して平時の範囲なら自己申告の段へ (安全判定も通る)
     let r = resume(child, KEY).await;
     assert_eq!(r["status"], "interrupted");
@@ -6803,8 +6888,8 @@ async fn temperature_over_tolerance_interrupts_then_manager_resume_stays_auto() 
     assert_eq!(put(id, &[], body).await["status"], "interrupted");
     let ev = events(&app);
     assert_eq!(
-        (ev.len(), ev[0].1["data"]["reason"].clone()),
-        (1, json!("血圧が平時の値の許容幅を超えている"))
+        (ev.len(), ev[1].1["data"]["reason"].clone()),
+        (2, json!("血圧が平時の値の許容幅を超えている"))
     );
     assert_eq!(
         method(&resume(id, KEY).await),
@@ -6858,7 +6943,7 @@ async fn temperature_over_tolerance_interrupts_then_manager_resume_stays_auto() 
         method(&m),
         (json!("interrupted"), json!("自動点呼"), Value::Null)
     );
-    assert_eq!(events(&app).len(), 1);
+    assert_eq!(events(&app).len(), 2);
 }
 
 /// 体温・血圧の許容外で中断した自動点呼でキオスクの「遠隔点呼へ移行」(`PUT …/escalate-remote`) を押すと、同じ transaction で
@@ -7080,6 +7165,7 @@ async fn vitals_auto_remote_option_escalates_at_medical() {
     assert_eq!(m["interrupted_at"], Value::Null);
     assert!(m["escalated_to_remote_at"].is_string());
     assert!(records(id).await.is_empty());
+    // 企業設定 ② 自動で遠隔: tenko_escalated (メール) + 安全判定の不合格 (mail: false) (Refs alc-app#1088)
     let ev = events(&app);
     assert_eq!(
         (
@@ -7088,11 +7174,16 @@ async fn vitals_auto_remote_option_escalates_at_medical() {
             ev[0].1["data"]["reason"].clone()
         ),
         (
-            1,
+            2,
             "tenko_escalated",
             json!("体温が平時の値の許容幅を超えている")
         )
     );
+    assert_eq!(ev[0].1.get("mail"), None);
+    assert_eq!(ev[1].0, "safety_judgment_fail");
+    assert_eq!(ev[1].1["mail"], json!(false));
+    assert_eq!(ev[1].1["data"]["failed_items"], json!(["temperature"]));
+    assert_eq!(ev[1].1["data"]["session_id"], json!(id));
     // 切り替えた後の安全判定は体温では中断しない
     let s = send(
         &app,
@@ -7116,7 +7207,13 @@ async fn vitals_auto_remote_option_escalates_at_medical() {
             json!("血圧が平時の値の許容幅を超えている")
         )
     );
-    assert_eq!(events(&app).len(), 1);
+    let ev = events(&app);
+    assert_eq!(ev.len(), 2);
+    let items = ev[1].1["data"]["failed_items"].as_array().unwrap().clone();
+    assert!(
+        items.contains(&json!("temperature")) && items.contains(&json!("systolic")),
+        "{items:?}"
+    );
 
     // 平時の範囲なら今どおり自動点呼のまま
     let id = new_session().await;
@@ -7180,19 +7277,24 @@ async fn vitals_cancel_option_interrupts_like_interrupt() {
     );
     assert!(m["interrupted_at"].is_string());
     assert_eq!(m["escalated_to_remote_at"], Value::Null);
+    // 企業設定 ③ 中止: 安全判定の不合格 (メール) + そのとき出る中断は mail: false (Refs alc-app#1088)
     let ev = events(&app);
     assert_eq!(
         (
             ev.len(),
-            ev[0].0.as_str(),
-            ev[0].1["data"]["reason"].clone()
+            ev[1].0.as_str(),
+            ev[1].1["data"]["reason"].clone()
         ),
         (
-            1,
+            2,
             "tenko_interrupted",
             json!("体温が平時の値の許容幅を超えている")
         )
     );
+    assert_eq!(ev[1].1["mail"], json!(false));
+    assert_eq!(ev[0].0, "safety_judgment_fail");
+    assert_eq!(ev[0].1.get("mail"), None);
+    assert_eq!(ev[0].1["data"]["failed_items"], json!(["temperature"]));
 }
 
 /// 企業設定 ③ 中止で自動で終えるときの理由・代替措置の文 (alc-migrations 265。NULL は既定文)
@@ -7542,6 +7644,10 @@ async fn vitals_escalated_session_not_interrupted_by_vitals() {
     let ev = events(&app);
     assert_eq!(
         (ev[0].0.as_str(), ev[0].1["data"]["failed_items"].clone()),
+        ("safety_judgment_fail", json!(["fatigue"]))
+    );
+    assert_eq!(
+        (ev[1].0.as_str(), ev[1].1["data"]["failed_items"].clone()),
         ("tenko_interrupted", json!(["fatigue"]))
     );
 
@@ -7681,6 +7787,15 @@ async fn driver_restart_cancel_releases_schedule() {
 
     cancel(&app, t, &first, "乗務員が最初からやり直した").await;
     assert_eq!(schedule_consumption(sch).await, (false, None));
+    // やり直しの取消は Webhook だけ (異常ではないのでメールしない = mail: false。Refs alc-app#1088)
+    let ev = events(&app);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].0, "tenko_cancelled");
+    assert_eq!(ev[0].1["mail"], json!(false));
+    assert_eq!(
+        ev[0].1["data"]["cancel_reason"],
+        "乗務員が最初からやり直した"
+    );
     let kept: Option<Uuid> = admin()
         .await
         .query_one(
@@ -8068,7 +8183,12 @@ async fn remote_pending_and_judged_notices() {
     )
     .await;
     assert_eq!(got.status, 200);
-    assert!(events(&app).is_empty());
+    // 取消は tenko_cancelled (メールあり。Refs alc-app#1088)
+    let ev = events(&app);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].0, "tenko_cancelled");
+    assert_eq!(ev[0].1.get("mail"), None);
+    assert_eq!(ev[0].1["data"]["cancel_reason"], "通話に出なかった");
     let got = send_h(&app, "POST", &u(cancelled), t, &admin_headers(), Some(ok)).await;
     assert_eq!(got.status, 200);
     let ev = events(&app);
@@ -8180,15 +8300,16 @@ async fn bp_off_without_temperature_goes_by_action() {
     assert_eq!(
         (
             ev.len(),
-            ev[0].0.as_str(),
-            ev[0].1["data"]["reason"].clone()
+            ev[1].0.as_str(),
+            ev[1].1["data"]["reason"].clone()
         ),
         (
-            1,
+            2,
             "tenko_interrupted",
             json!("血圧が平時の値の許容幅を超えている")
         )
     );
+    assert_eq!(ev[0].0, "safety_judgment_fail");
     // 運転者の「遠隔点呼へ移行」: 自己申告へ進めず体温・血圧の段へ (遠隔点呼として体温を測る)
     let r = send(
         &app,
@@ -8228,7 +8349,15 @@ async fn bp_off_without_temperature_goes_by_action() {
     assert!(m["escalated_to_remote_at"].is_string());
     assert_eq!(m["interrupted_at"], Value::Null);
     let ev = events(&app);
-    assert_eq!((ev.len(), ev[0].0.as_str()), (1, "tenko_escalated"));
+    assert_eq!((ev.len(), ev[0].0.as_str()), (2, "tenko_escalated"));
+    assert_eq!(
+        (
+            ev[1].0.as_str(),
+            ev[1].1["mail"].clone(),
+            ev[1].1["data"]["failed_items"].clone()
+        ),
+        ("safety_judgment_fail", json!(false), json!(["systolic"]))
+    );
     remeasure(id).await;
 
     // ③ cancel: 体温なしのまま中断と同時に終了

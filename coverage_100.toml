@@ -48,6 +48,10 @@ path = "crates/measurements/src/tenko/judgment.rs"
 [[files]]
 path = "crates/measurements/src/tenko/fire.rs"
 
+# 点呼の出来事の 4 種のイベントの本文と mail: false (完了・取消・安全判定の不合格・機器故障。Refs alc-app#1088)
+[[files]]
+path = "crates/measurements/src/tenko/events.rs"
+
 # 電子車検証の番号の検査と車検期限の照合
 [[files]]
 path = "crates/measurements/src/carins.rs"

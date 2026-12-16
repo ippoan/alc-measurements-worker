@@ -7,6 +7,7 @@
 mod support;
 
 use measurements::deferred::{sweep, SweepSummary};
+use measurements::service::SharedService;
 use measurements::LogSink;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -366,7 +367,12 @@ async fn test_confirm_it_tenko_fires_pending_once() {
     )
     .await;
     assert_eq!(got.status, 200);
-    assert_eq!(tenko.requests().len(), 1);
+    // 着信は 1 回だけ。通常点呼の確定は完了を渡す (dev端末は渡さない。Refs alc-app#1088)
+    let sent = tenko.requests();
+    assert_eq!(sent.len(), 2);
+    let done: Value = serde_json::from_str(&sent[1].body).unwrap();
+    assert_eq!(done["event_type"], "tenko_completed");
+    assert_eq!(done["payload"]["data"]["tenko_method"], "通常点呼");
 }
 
 #[tokio::test]
@@ -527,7 +533,7 @@ async fn test_confirm_db_failure_is_500() {
 async fn test_sweep_list_failure_logs_fixed_words() {
     let mut pg = broken_client().await;
     let (log, logs) = log_sink();
-    assert_eq!(sweep(&mut pg, &log).await, None);
+    assert_eq!(sweep(&mut pg, &log, None).await, None);
     let logs = logs.lock().unwrap().clone();
     assert_eq!(logs.len(), 1, "{logs:?}");
     assert!(logs[0].starts_with("measurements: tenko sweep list failed: db ("));
@@ -588,8 +594,21 @@ async fn test_sweep_confirms_only_aged_pending_as_normal_tenko() {
 
     let mut pg = rt_client().await;
     let (log, logs) = log_sink();
-    let summary = sweep(&mut pg, &log).await.unwrap();
+    let tenko = MockService::ok();
+    let summary = sweep(&mut pg, &log, Some(tenko.clone() as SharedService))
+        .await
+        .unwrap();
     drop_fail_record_insert(failing).await;
+    // 確定で作った通常点呼の完了だけ渡す (dev の測定の中止は渡さない)
+    let fired: Vec<Value> = tenko
+        .requests()
+        .iter()
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .collect();
+    assert_eq!(fired.len(), 1, "{fired:?}");
+    assert_eq!(fired[0]["event_type"], "tenko_completed");
+    assert_eq!(fired[0]["payload"]["data"]["tenko_method"], "通常点呼");
+    assert_eq!(fired[0]["payload"].get("mail"), None);
     // 載るのは時刻を戻した確定待ちの 4 件 (このテストの外の行は載らない)
     assert_eq!(
         summary,
@@ -629,7 +648,7 @@ async fn test_sweep_confirms_only_aged_pending_as_normal_tenko() {
     assert_eq!(sessions, vec![("pre_operation".into(), "IT点呼".into())]);
     // 失敗した測定は入力が残り、次の回に確定する
     assert!(pending_of(&aged_failing).await.is_some());
-    let summary = sweep(&mut pg, &log).await.unwrap();
+    let summary = sweep(&mut pg, &log, None).await.unwrap();
     assert_eq!(
         summary,
         SweepSummary {
