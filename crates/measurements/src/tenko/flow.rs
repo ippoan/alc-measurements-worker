@@ -238,13 +238,17 @@ pub struct ResumeIdentity {
 /// 自己再開の本人確認として受ける方法 (`tenko_sessions.resume_identity_method` の CHECK と同じ。migration 209)
 pub const RESUME_IDENTITY_METHODS: [&str; 2] = ["vein", "face"];
 
-/// `PUT …/vehicle` の本文 (業務前 二十 ハ)。どちらも無ければ 400
+/// `PUT …/vehicle` の本文 (業務前 二十 ハ)。`carins_cert_no` と `vehicle_number` のどちらも無ければ 400
 #[derive(Debug, Clone, Deserialize)]
 pub struct SetVehicle {
     #[serde(default)]
     pub carins_cert_no: Option<String>,
     #[serde(default)]
     pub vehicle_number: Option<String>,
+    /// 乗務員が入力欄に打った値 (任意。trim、空白だけは無し)。キオスクは候補の車番で登録するときも打った値を送る。
+    /// 登録の判定には使わない (これだけでは 400)。列 `vehicle_number_typed` に毎回上書きで残す (alc-migrations 267)
+    #[serde(default)]
+    pub vehicle_number_typed: Option<String>,
 }
 
 /// rust の `EscalateToRemote`
@@ -448,7 +452,7 @@ pub mod sql {
     );
 
     /// [`LIST`] の端末の列の位置 ([`SESSION_COLUMNS`] の直後)
-    pub const LIST_DEVICE_COL: usize = 63;
+    pub const LIST_DEVICE_COL: usize = 64;
 
     /// [`LIST`] の写した血圧の時刻の列の位置 (端末の直後)
     pub const LIST_BP_MEASURED_AT_COL: usize = LIST_DEVICE_COL + 1;
@@ -467,20 +471,20 @@ pub mod sql {
         " FROM alc_api.tenko_sessions s WHERE s.id = $1 AND s.tenant_id = $2"
     );
 
-    /// 中断した点呼 (親) に結ぶ子の点呼を作る (alc-migrations 259)。乗務員・予定・種別・方法・場所・責任者・車両・車検証・
+    /// 中断した点呼 (親) に結ぶ子の点呼を作る (alc-migrations 259)。乗務員・予定・種別・方法・場所・責任者・車両 (打った番号を含む)・車検証・
     /// 遠隔点呼への切り替えと、運行管理者の再開の欄は親から写す。本人確認は今回のもの。段より前の結果は印のときだけ写す。
     /// $1 status / $2 identity_face_photo_url / $3 本人確認の方法 (`resume_identity_method`) / $4 measurement_id /
     /// $5 自己申告と安全判定を写す / $6 日常点検を写す / $7 携行品を写す / $8 親の id / $9 tenant_id
     pub const CREATE_CHILD: &str = concatcp!(
         "WITH s AS (INSERT INTO alc_api.tenko_sessions (tenant_id, employee_id, schedule_id, tenko_type, tenko_method, \
              status, identity_verified_at, identity_face_photo_url, location, responsible_manager_name, started_at, \
-             measurement_id, vehicle_number, vehicle_number_source, carins_cert_no, carins_vehicle_id, \
+             measurement_id, vehicle_number, vehicle_number_source, vehicle_number_typed, carins_cert_no, carins_vehicle_id, \
              carins_expires_on, carins_matched_by, escalated_to_remote_at, remote_escalation_reason, \
              self_declaration, safety_judgment, daily_inspection, carrying_items_checked, \
              resumed_at, resume_reason, resumed_by_user_id, resumed_by_name, resume_identity_method, parent_session_id) \
          SELECT p.tenant_id, p.employee_id, p.schedule_id, p.tenko_type, p.tenko_method, \
              $1, NOW(), $2, p.location, p.responsible_manager_name, NOW(), \
-             $4, p.vehicle_number, p.vehicle_number_source, p.carins_cert_no, p.carins_vehicle_id, \
+             $4, p.vehicle_number, p.vehicle_number_source, p.vehicle_number_typed, p.carins_cert_no, p.carins_vehicle_id, \
              p.carins_expires_on, p.carins_matched_by, p.escalated_to_remote_at, p.remote_escalation_reason, \
              CASE WHEN $5 THEN p.self_declaration END, CASE WHEN $5 THEN p.safety_judgment END, \
              CASE WHEN $6 THEN p.daily_inspection END, CASE WHEN $7 THEN p.carrying_items_checked END, \
@@ -779,11 +783,12 @@ pub mod sql {
         "SELECT vehicle_number FROM alc_api.tenko_schedules WHERE id = $1 AND tenant_id = $2";
 
     /// 車両番号の記録。$1 vehicle_number / $2 source / $3 carins_cert_no / $4 carins_expires_on / $5 carins_matched_by
-    /// ($3〜$5 は車検証に一致したときだけ値を入れ、無ければ既存の値を保つ) / $6 id / $7 tenant_id
+    /// ($3〜$5 は車検証に一致したときだけ値を入れ、無ければ既存の値を保つ) / $6 id / $7 tenant_id /
+    /// $8 乗務員が打った値 (毎回上書き。NULL なら NULL に戻す — 記録が最後に登録した車両と食い違わないため)
     pub const SET_VEHICLE: &str = concatcp!(
         "WITH s AS (UPDATE alc_api.tenko_sessions SET vehicle_number = $1, vehicle_number_source = $2, \
              carins_cert_no = COALESCE($3, carins_cert_no), carins_expires_on = COALESCE($4, carins_expires_on), \
-             carins_matched_by = COALESCE($5, carins_matched_by), updated_at = NOW() \
+             carins_matched_by = COALESCE($5, carins_matched_by), vehicle_number_typed = $8, updated_at = NOW() \
          WHERE id = $6 AND tenant_id = $7",
         RETURNING_SESSION
     );
@@ -3509,6 +3514,8 @@ async fn vehicle_handler(
 ) -> Response {
     let cert_no = clean(body.carins_cert_no.as_deref());
     let typed = clean(body.vehicle_number.as_deref());
+    // 乗務員が入力欄に打った値。登録の判定 (vehicle_required) には使わず、列に残すだけ
+    let typed_input = clean(body.vehicle_number_typed.as_deref());
     if cert_no.is_none() && typed.is_none() {
         return bad_request(
             "vehicle_required",
@@ -3586,6 +3593,7 @@ async fn vehicle_handler(
                         (&carins_matched, Type::TEXT),
                         (&id, Type::UUID),
                         (&tenant_id, Type::UUID),
+                        (&typed_input, Type::TEXT),
                     ],
                 )
                 .await?;

@@ -5190,6 +5190,116 @@ async fn vehicle_number_sources() {
         ),
         (json!("横浜 200 い 56-78"), json!("manual"))
     );
+    // 打たなかった登録の応答は vehicle_number_typed = null
+    assert_eq!(j["vehicle_number_typed"], Value::Null);
+
+    // 乗務員が打った値 (vehicle_number_typed): 候補の車番で登録しても打った値を別に残す (trim)。列と応答に入る
+    let typed_col = |id: String| async move {
+        admin()
+            .await
+            .query_one(
+                "SELECT vehicle_number, vehicle_number_typed FROM alc_api.tenko_sessions WHERE id = $1",
+                &[&Uuid::parse_str(&id).unwrap()],
+            )
+            .await
+            .map(|r| (r.get::<_, Option<String>>(0), r.get::<_, Option<String>>(1)))
+            .unwrap()
+    };
+    let j = send(
+        &app,
+        "PUT",
+        &uri,
+        t,
+        Some(json!({ "vehicle_number": "帯広 100 か 37-28", "vehicle_number_typed": " 3728 " })),
+    )
+    .await
+    .json();
+    assert_eq!(
+        (
+            j["vehicle_number"].clone(),
+            j["vehicle_number_typed"].clone()
+        ),
+        (json!("帯広 100 か 37-28"), json!("3728"))
+    );
+    assert_eq!(
+        typed_col(sid.clone()).await,
+        (Some("帯広 100 か 37-28".into()), Some("3728".into()))
+    );
+    // 打った値だけでは登録しない (400。列は変わらない)
+    let r = send(
+        &app,
+        "PUT",
+        &uri,
+        t,
+        Some(json!({ "vehicle_number_typed": "9999" })),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.json()["error"].clone()),
+        (400, json!("vehicle_required"))
+    );
+    assert_eq!(typed_col(sid.clone()).await.1, Some("3728".into()));
+    // 空白だけは NULL
+    let j = send(
+        &app,
+        "PUT",
+        &uri,
+        t,
+        Some(json!({ "vehicle_number": "帯広 100 か 37-28", "vehicle_number_typed": "  " })),
+    )
+    .await
+    .json();
+    assert_eq!(j["vehicle_number_typed"], Value::Null);
+    assert_eq!(typed_col(sid.clone()).await.1, None);
+    // 送らない登録は前の値を残さず NULL に戻す (毎回上書き)
+    send(
+        &app,
+        "PUT",
+        &uri,
+        t,
+        Some(json!({ "vehicle_number": "帯広 100 か 37-28", "vehicle_number_typed": "3728" })),
+    )
+    .await;
+    assert_eq!(typed_col(sid.clone()).await.1, Some("3728".into()));
+    let j = send(
+        &app,
+        "PUT",
+        &uri,
+        t,
+        Some(json!({ "vehicle_number": "横浜 200 い 56-78" })),
+    )
+    .await
+    .json();
+    assert_eq!(j["vehicle_number_typed"], Value::Null);
+    assert_eq!(typed_col(sid.clone()).await.1, None);
+    // 点呼の記録 (record_data) にも key vehicle_number_typed で入る (取り消しで記録を書く)
+    let rec = sess(t, emp, "pre_operation", "自動点呼", "medical_pending", &[]).await;
+    send(
+        &app,
+        "PUT",
+        &format!("/api/tenko/sessions/{rec}/vehicle"),
+        t,
+        Some(json!({ "vehicle_number": "帯広 100 か 37-28", "vehicle_number_typed": "3728" })),
+    )
+    .await;
+    let r = send(
+        &app,
+        "POST",
+        &format!("/api/tenko/sessions/{rec}/cancel"),
+        t,
+        Some(json!({ "reason": "体調不良" })),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let data = records(rec).await[0].2.clone();
+    assert_eq!(
+        (
+            data["vehicle_number"].clone(),
+            data["vehicle_number_typed"].clone()
+        ),
+        (json!("帯広 100 か 37-28"), json!("3728"))
+    );
+
     // 予定の無い点呼の手入力は manual
     let remote = sess(t, emp, "pre_operation", "遠隔点呼", "medical_pending", &[]).await;
     let ruri = format!("/api/tenko/sessions/{remote}/vehicle");

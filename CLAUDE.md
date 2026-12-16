@@ -121,7 +121,10 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
 - 自己点検表の不足 (alc-migrations 204): 点呼セッションに `vehicle_number`・`vehicle_number_source` (carins/schedule/manual)・`resumed_by_name`・
   `alternative_measure` (record_data にも入る)。`PUT /api/tenko/sessions/{id}/vehicle` (車検証の管理番号が car_inspection に一致すれば登録番号
   `CarNo` = carins、無ければ入力値で予定と同じなら schedule・違えば manual、どちらも無ければ 400。`carins.rs` の `CarinsLookup.car_no` は
-  この口だけが使う)。開始は予定の `vehicle_number` を写す。測定の有効時間は体温と血圧で別 (alc-migrations 222。`tenko::flow::validity`):
+  この口だけが使う)。同じ口の本文 `vehicle_number_typed` (任意。乗務員が入力欄に打った値。キオスクは候補の車番で登録しても送る) は trim して列
+  `vehicle_number_typed` (alc-migrations 267) に**毎回上書き**で書く (送らない・空白だけの登録は NULL。COALESCE にしない — 記録が最後に登録した車両と
+  食い違わないため)。登録の判定には使わない (これだけでは 400)。応答と record_data に出る (tenko-worker の CSV がこの key を読む)。子の点呼は親から写す。
+  開始は予定の `vehicle_number` を写す。測定の有効時間は体温と血圧で別 (alc-migrations 222。`tenko::flow::validity`):
   体温は `employee_health_baselines.measurement_validity_minutes` (無ければ 30 分)、血圧は `bp_validity_minutes` (NULL・行なし = **当日中** =
   日本時間の同じ日付。`BpValidity`)。時刻も別: 体温は測定の `medical_measured_at`、点呼に写した血圧は `bp_measured_at` (古い行は NULL で
   `medical_measured_at` に落とす。早い方にまとめない)。`PUT …/medical` は過ぎた体温を 400 `measurement_expired`、子の点呼の作成 (`self-resume`)・携行品(無ければ日常点検)の後の
