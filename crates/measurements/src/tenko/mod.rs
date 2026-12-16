@@ -9,6 +9,7 @@
 //!   (アルコールの結果を本文で受ける段の口は無い)
 //! - [`judgment`] — 運行管理者の判定 (`POST /tenko/sessions/{id}/judgment`)。判定待ち (`judgment_pending`) を閉じて記録を書く
 //! - [`vehicles`] — キオスクの車両番号の候補 (`GET /tenko/sessions/{id}/vehicle-candidates`。テンキーで打った数字から)
+//! - [`phase`] — 点呼の段階 (中断の 4 つの場合を含む 8 つ) を行から決める 1 つの関数と、一覧の絞り込みの同じ判定の SQL
 //! - [`fire`] — 点呼の節目の webhook を、応答の後に ippoan/alc-tenko-worker の内部の口へ渡す (送信はあちらの 1 か所)
 
 pub mod alcohol;
@@ -16,6 +17,7 @@ pub mod fire;
 pub mod flow;
 pub mod judgment;
 pub mod normal;
+pub mod phase;
 pub mod record;
 pub mod vehicles;
 

@@ -1007,11 +1007,29 @@ async fn safety_judgment_interrupt_resume_and_cancel() {
         404
     );
 
-    // 中止 (記録を書く)。完了・中止済みは弾く
+    // 再開済み (キオスクの続き待ち) の中断は取り消さない (409。中断の記録を上書きしない。Refs alc-app#676)
     let c = send(
         &app,
         "POST",
         &uri("cancel"),
+        t,
+        Some(json!({ "reason": "取りやめ" })),
+    )
+    .await;
+    assert_eq!(
+        (c.status, c.json()["error"].clone()),
+        (409, json!("session_interrupted"))
+    );
+    assert_eq!(session_status(id).await, "interrupted");
+    // 中断した時・運行管理者が再開した時の 2 行のまま
+    assert_eq!(records(id).await.len(), 2);
+    // 進行中の中止 (記録を書く)。完了・中止済みは弾く
+    let live = sess(t, emp, "pre_operation", "自動点呼", "medical_pending", &[]).await;
+    let luri = format!("/api/tenko/sessions/{live}/cancel");
+    let c = send(
+        &app,
+        "POST",
+        &luri,
         t,
         Some(json!({ "reason": "取りやめ" })),
     )
@@ -1021,12 +1039,9 @@ async fn safety_judgment_interrupt_resume_and_cancel() {
         (c["status"].clone(), c["cancel_reason"].clone()),
         (json!("cancelled"), json!("取りやめ"))
     );
-    // 中断した時・運行管理者が再開した時・中止の 3 行
-    assert_eq!(records(id).await.len(), 3);
+    assert_eq!(records(live).await.len(), 1);
     assert_eq!(
-        send(&app, "POST", &uri("cancel"), t, Some(json!({})))
-            .await
-            .status,
+        send(&app, "POST", &luri, t, Some(json!({}))).await.status,
         400
     );
     assert_eq!(
@@ -3941,7 +3956,8 @@ async fn manager_key_cancel_interrupt_resume_scope() {
     let u = |id: Uuid, step: &str| format!("/api/tenko/sessions/{id}/{step}");
     let reason = || Some(json!({ "reason": "席から", "resumed_by_name": "席 管理者" }));
 
-    // 本番の席の鍵: 遠隔点呼・自動点呼も中断 → 再開 → 取り消しまで通る
+    // 本番の席の鍵: 遠隔点呼・自動点呼も中断 → 再開まで通る。再開済みの中断の取り消しは 409 (中断は取り消さない)、
+    // 中断していない点呼の取り消しは通る
     for method in ["遠隔点呼", "自動点呼"] {
         let s = sess(t, emp, "pre_operation", method, "medical_pending", &[]).await;
         let i = send_h(&app, "POST", &u(s, "interrupt"), t, &key, reason()).await;
@@ -3960,14 +3976,23 @@ async fn manager_key_cancel_interrupt_resume_scope() {
         assert_eq!(resume_events(s).await[0].5, "medical_pending", "{method}");
         let c = send_h(&app, "POST", &u(s, "cancel"), t, &key, reason()).await;
         assert_eq!(
+            (c.status, c.json()["error"].clone()),
+            (409, json!("session_interrupted")),
+            "{method}"
+        );
+        assert_eq!(session_status(s).await, "interrupted", "{method}");
+        let live = sess(t, emp, "pre_operation", method, "medical_pending", &[]).await;
+        let c = send_h(&app, "POST", &u(live, "cancel"), t, &key, reason()).await;
+        assert_eq!(
             (c.status, c.json()["status"].clone()),
             (200, json!("cancelled")),
             "{method}"
         );
-        assert_eq!(session_status(s).await, "cancelled", "{method}");
+        assert_eq!(session_status(live).await, "cancelled", "{method}");
     }
 
-    // 本番の席の鍵: IT点呼 は中断 → 再開 → 取り消しまで通る (子の点呼は始められないので、再開は記録だけで中断のまま)
+    // 本番の席の鍵: IT点呼 は中断 → 再開まで通る (子の点呼は始められないので、再開は記録だけで中断のまま)。
+    // 再開済みの中断は取り消さない (409)
     let it = sess(t, emp, "normal", "IT点呼", "self_declaration_pending", &[]).await;
     let i = send_h(&app, "POST", &u(it, "interrupt"), t, &key, reason())
         .await
@@ -3985,10 +4010,9 @@ async fn manager_key_cancel_interrupt_resume_scope() {
         (json!("interrupted"), Value::Null, json!("席 管理者"))
     );
     assert_eq!(resume_events(it).await[0].5, "interrupted");
-    let c = send_h(&app, "POST", &u(it, "cancel"), t, &key, reason())
-        .await
-        .json();
-    assert_eq!(c["status"], "cancelled");
+    let c = send_h(&app, "POST", &u(it, "cancel"), t, &key, reason()).await;
+    assert_eq!(c.status, 409);
+    assert_eq!(session_status(it).await, "interrupted");
 
     // 開発用の席の鍵: どの点呼にも触れる (前の版で残った dev 軸の遠隔点呼を一覧から取り消す)
     let dev = [("is_dev", "true")];
@@ -7405,6 +7429,19 @@ async fn cancel(app: &App, t: Uuid, id: &str, reason: &str) {
     );
 }
 
+/// 取り消しの status だけ (断られる側を見る)
+async fn cancel_status(app: &App, t: Uuid, id: Uuid, reason: &str) -> u16 {
+    send(
+        app,
+        "POST",
+        &format!("/api/tenko/sessions/{id}/cancel"),
+        t,
+        Some(json!({ "reason": reason })),
+    )
+    .await
+    .status
+}
+
 // 乗務員の「最初からやり直す」(alc-app の TenkoKiosk.vue の RESTART_CANCEL_REASON) で取り消した点呼は、予定を未消費に戻し、
 // 同じ予定でまた始められる。取り消した点呼の schedule_id は残る
 #[tokio::test]
@@ -7511,8 +7548,8 @@ async fn driver_restart_cancel_of_child_releases_schedule() {
     assert_eq!(schedule_consumption(sch).await, (true, Some(next)));
 }
 
-// 子のやり直しで戻した予定を新しい点呼 N が消費した後に、中断のまま残っていた親 P をやり直しの理由で取り消しても、
-// 予定は N の消費のまま (予定は P を指していない)
+// 子のやり直しで戻した予定を新しい点呼 N が消費した後に、中断のまま残っていた親 P (子で続けた親) をやり直しの理由で
+// 取り消そうとしても 409 (中断は取り消さない)。親は中断のまま、予定は N の消費のまま
 #[tokio::test]
 async fn restart_cancel_of_stale_parent_keeps_new_consumer() {
     let app = app().await;
@@ -7527,11 +7564,15 @@ async fn restart_cancel_of_stale_parent_keeps_new_consumer() {
     assert_eq!(again.status, 201);
     let next: Uuid = again.json()["id"].as_str().unwrap().parse().unwrap();
 
-    cancel(&app, t, &parent.to_string(), "乗務員が最初からやり直した").await;
+    assert_eq!(
+        cancel_status(&app, t, parent, "乗務員が最初からやり直した").await,
+        409
+    );
+    assert_eq!(session_status(parent).await, "interrupted");
     assert_eq!(schedule_consumption(sch).await, (true, Some(next)));
 }
 
-// 子が生きている間に、中断のまま残った親をやり直しの理由で取り消しても、予定は子の消費のまま
+// 子が生きている間に、中断のまま残った親をやり直しの理由で取り消そうとしても 409。予定は子の消費のまま
 #[tokio::test]
 async fn restart_cancel_of_parent_keeps_live_child_consumer() {
     let app = app().await;
@@ -7541,7 +7582,10 @@ async fn restart_cancel_of_parent_keeps_live_child_consumer() {
     let sch = schedule(t, emp, "pre_operation", Some("安全運転")).await;
     let (parent, child) = scheduled_parent_and_child(&app, t, emp, sch).await;
 
-    cancel(&app, t, &parent.to_string(), "乗務員が最初からやり直した").await;
+    assert_eq!(
+        cancel_status(&app, t, parent, "乗務員が最初からやり直した").await,
+        409
+    );
     assert_eq!(schedule_consumption(sch).await, (true, Some(child)));
 }
 
@@ -8060,4 +8104,369 @@ async fn temperature_required_unless_auto_bp_off() {
         ),
         (json!("medical_pending"), Value::Null, Value::Null)
     );
+}
+
+/// 一覧の (id, phase) と total。`q` は `?` の後ろ
+async fn listed_phases(app: &App, t: Uuid, q: &str) -> (u16, Vec<(Uuid, String)>, i64) {
+    let got = send(app, "GET", &format!("/api/tenko/sessions?{q}"), t, None).await;
+    if got.status != 200 {
+        return (got.status, Vec::new(), 0);
+    }
+    let v = got.json();
+    let mut rows: Vec<(Uuid, String)> = v["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["id"].as_str().unwrap().parse().unwrap(),
+                s["phase"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    rows.sort();
+    (got.status, rows, v["total"].as_i64().unwrap())
+}
+
+/// 点呼の段階 `phase` (Refs alc-app#676): 一覧の要素と 1 件取得に段階を出し、`?phase=` (カンマ区切り) で絞れる。
+/// 中断 (`interrupted`) の 4 つの場合 (中断中・再開済み・子で続けた親・中断で終了) を見分け、優先は D → C → B → A。
+/// 一覧の絞り込み (SQL) と応答の段階 (Rust の関数) が全部の段階で一致する。知らない名前は 400
+#[tokio::test]
+async fn phase_in_list_get_and_filter() {
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "段階 一郎").await;
+    let resumed = ("resumed_by_name", "'運行 太郎'");
+    let a = sess(t, emp, "pre_operation", "自動点呼", "interrupted", &[]).await;
+    // 子の点呼がまた中断した形 (再開の欄と本人確認の方法を写している) は中断中
+    let a2 = sess(
+        t,
+        emp,
+        "pre_operation",
+        "自動点呼",
+        "interrupted",
+        &[resumed, ("resume_identity_method", "'vein'")],
+    )
+    .await;
+    let b = sess(
+        t,
+        emp,
+        "pre_operation",
+        "自動点呼",
+        "interrupted",
+        &[resumed],
+    )
+    .await;
+    let c = sess(
+        t,
+        emp,
+        "pre_operation",
+        "自動点呼",
+        "interrupted",
+        &[resumed],
+    )
+    .await;
+    let link = format!("'{c}'");
+    let child = sess(
+        t,
+        emp,
+        "pre_operation",
+        "自動点呼",
+        "medical_pending",
+        &[("parent_session_id", link.as_str())],
+    )
+    .await;
+    // 中断で終了は再開済み・子ありより先
+    let d = sess(
+        t,
+        emp,
+        "pre_operation",
+        "自動点呼",
+        "interrupted",
+        &[resumed, ("interrupt_closed_at", "NOW()")],
+    )
+    .await;
+    let done = sess(t, emp, "pre_operation", "自動点呼", "completed", &[]).await;
+    // 取消で上書きされた本番の行 (cancelled + interrupt_closed_at) は cancelled のまま
+    let cancelled = sess(
+        t,
+        emp,
+        "pre_operation",
+        "自動点呼",
+        "cancelled",
+        &[("interrupt_closed_at", "NOW()")],
+    )
+    .await;
+    let pending = sess(t, emp, "pre_operation", "遠隔点呼", "judgment_pending", &[]).await;
+    let mut want: Vec<(Uuid, String)> = [
+        (a, "interrupted"),
+        (a2, "interrupted"),
+        (b, "resumed_waiting"),
+        (c, "continued"),
+        (child, "in_progress"),
+        (d, "interrupt_closed"),
+        (done, "completed"),
+        (cancelled, "cancelled"),
+        (pending, "judgment_pending"),
+    ]
+    .into_iter()
+    .map(|(id, p)| (id, p.to_owned()))
+    .collect();
+    want.sort();
+
+    // 絞らなければ全部 (空の phase も絞らない)
+    for q in ["", "phase=", "phase=%20,"] {
+        assert_eq!(
+            listed_phases(&app, t, q).await,
+            (200, want.clone(), 9),
+            "{q}"
+        );
+    }
+    // 1 件取得も同じ段階
+    for (id, p) in &want {
+        let g = send(&app, "GET", &format!("/api/tenko/sessions/{id}"), t, None).await;
+        assert_eq!(g.json()["phase"], json!(p));
+    }
+    // 段階ごとの絞り込みは応答の段階と一致する (SQL と関数が同じ判定)
+    for p in [
+        "in_progress",
+        "judgment_pending",
+        "interrupted",
+        "resumed_waiting",
+        "continued",
+        "interrupt_closed",
+        "completed",
+        "cancelled",
+    ] {
+        let only: Vec<(Uuid, String)> = want.iter().filter(|(_, w)| w == p).cloned().collect();
+        let n = only.len() as i64;
+        assert!(n > 0, "{p}");
+        assert_eq!(
+            listed_phases(&app, t, &format!("phase={p}")).await,
+            (200, only, n),
+            "{p}"
+        );
+    }
+    // カンマ区切りで複数 (中断中と再開済み = 運行管理者の確認待ちの枠)
+    let mut ab: Vec<(Uuid, String)> = want
+        .iter()
+        .filter(|(_, w)| w == "interrupted" || w == "resumed_waiting")
+        .cloned()
+        .collect();
+    ab.sort();
+    assert_eq!(
+        listed_phases(&app, t, "phase=interrupted,resumed_waiting").await,
+        (200, ab, 3)
+    );
+    // 他の絞り込みと重ねられる
+    assert_eq!(
+        listed_phases(
+            &app,
+            t,
+            "status=interrupted&phase=continued,interrupt_closed"
+        )
+        .await,
+        (
+            200,
+            {
+                let mut v = vec![
+                    (c, "continued".to_owned()),
+                    (d, "interrupt_closed".to_owned()),
+                ];
+                v.sort();
+                v
+            },
+            2
+        )
+    );
+    // 知らない名前は 400
+    assert_eq!(
+        listed_phases(&app, t, "phase=interrupted,stopped").await.0,
+        400
+    );
+}
+
+/// 点呼の列 (status・方法・中止理由・中断で終了か)
+async fn session_cols(id: Uuid) -> (String, String, Option<String>, bool) {
+    let r = admin()
+        .await
+        .query_one(
+            "SELECT status, tenko_method, cancel_reason, interrupt_closed_at IS NOT NULL \
+             FROM alc_api.tenko_sessions WHERE id = $1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    (r.get(0), r.get(1), r.get(2), r.get(3))
+}
+
+/// 体温の許容外で中断した業務前の自動点呼 (段階は中断中。企業設定が `cancel` なら中断で終了)
+async fn vitals_interrupted(app: &App, t: Uuid, emp: Uuid) -> Uuid {
+    let id = sess(t, emp, "pre_operation", "自動点呼", "medical_pending", &[]).await;
+    let body = json!({ "temperature": 37.1, "systolic": 120, "diastolic": 80 });
+    let r = send(
+        app,
+        "PUT",
+        &format!("/api/tenko/sessions/{id}/medical"),
+        t,
+        Some(body),
+    )
+    .await
+    .json();
+    assert_eq!(r["status"], "interrupted");
+    id
+}
+
+/// 中断の点呼 (段階の A〜D) は取り消せず (409 `session_interrupted`)、遠隔点呼への移行は中断中 (A) だけ受ける
+/// (ユーザー決定 2026-12-16。Refs alc-app#676)。断った点呼は status・方法・中断で終了の欄・点呼の記録を変えない。
+/// 本番で起きた形 = 企業設定 `cancel` で中断と同時に中断で終了した点呼の取り消しも上書きしない。
+/// 口の判定をすり抜ける行 (子がいるのに再開の欄の無い親) も、移行の SQL が生き返らせない (二重の守り)
+#[tokio::test]
+async fn cancel_and_escalate_refuse_interrupt_phases() {
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "段階 二郎").await;
+    baseline(t, emp).await;
+    let cancel_of = |id: Uuid| {
+        let app = &app;
+        async move {
+            send(
+                app,
+                "POST",
+                &format!("/api/tenko/sessions/{id}/cancel"),
+                t,
+                Some(json!({ "reason": "取りやめ" })),
+            )
+            .await
+        }
+    };
+    let escalate_of = |id: Uuid| {
+        let app = &app;
+        async move {
+            send(
+                app,
+                "PUT",
+                &format!("/api/tenko/sessions/{id}/escalate-remote"),
+                t,
+                Some(json!({ "reason": "遠隔点呼へ移行" })),
+            )
+            .await
+        }
+    };
+    let set = |id: Uuid, sql: &'static str| async move {
+        admin()
+            .await
+            .execute(
+                &format!("UPDATE alc_api.tenko_sessions SET {sql} WHERE id = $1"),
+                &[&id],
+            )
+            .await
+            .unwrap();
+    };
+    let refused = |g: Got| {
+        assert_eq!(
+            (g.status, g.json()["error"].clone()),
+            (409, json!("session_interrupted"))
+        );
+    };
+    let unchanged = (
+        "interrupted".to_owned(),
+        "自動点呼".to_owned(),
+        None::<String>,
+        false,
+    );
+
+    // A: 中断中。取り消しは 409、移行は通る
+    let a = vitals_interrupted(&app, t, emp).await;
+    refused(cancel_of(a).await);
+    assert_eq!(session_cols(a).await, unchanged);
+    let r = escalate_of(a).await;
+    assert_eq!(
+        (r.status, r.json()["tenko_method"].clone()),
+        (200, json!("遠隔点呼"))
+    );
+
+    // B: 再開済み (キオスクの続き待ち)
+    let b = vitals_interrupted(&app, t, emp).await;
+    set(b, "resumed_at = NOW(), resumed_by_name = '運行 太郎'").await;
+    refused(cancel_of(b).await);
+    refused(escalate_of(b).await);
+    assert_eq!(session_cols(b).await, unchanged);
+    assert!(resume_events(b).await.is_empty());
+
+    // C: 子の点呼で続けた親
+    let c = vitals_interrupted(&app, t, emp).await;
+    set(c, "resumed_at = NOW(), resumed_by_name = '運行 太郎'").await;
+    let link = format!("'{c}'");
+    sess(
+        t,
+        emp,
+        "pre_operation",
+        "自動点呼",
+        "medical_pending",
+        &[("parent_session_id", link.as_str())],
+    )
+    .await;
+    refused(cancel_of(c).await);
+    refused(escalate_of(c).await);
+    assert_eq!(session_cols(c).await, unchanged);
+
+    // 二重の守り: 再開の欄が無いのに子がいる親は口の判定では中断中に見えるが、移行の SQL が 0 行で断る
+    let c2 = vitals_interrupted(&app, t, emp).await;
+    let link2 = format!("'{c2}'");
+    sess(
+        t,
+        emp,
+        "pre_operation",
+        "自動点呼",
+        "medical_pending",
+        &[("parent_session_id", link2.as_str())],
+    )
+    .await;
+    refused(escalate_of(c2).await);
+    assert_eq!(session_cols(c2).await, unchanged);
+    assert!(resume_events(c2).await.is_empty());
+
+    // D: 中断で終了 (運行管理者が close-interrupted で閉じた)
+    let d = vitals_interrupted(&app, t, emp).await;
+    let closed = send_h(
+        &app,
+        "POST",
+        &format!("/api/tenko/sessions/{d}/close-interrupted"),
+        t,
+        &admin_headers(),
+        Some(close_body()),
+    )
+    .await;
+    assert_eq!(closed.status, 200);
+    let recs = records(d).await.len();
+    refused(cancel_of(d).await);
+    refused(escalate_of(d).await);
+    let closed_cols = ("interrupted".to_owned(), "自動点呼".to_owned(), None, true);
+    assert_eq!(session_cols(d).await, closed_cols);
+    assert_eq!(records(d).await.len(), recs);
+
+    // 本番で起きた形: 企業設定 `cancel` で中断と同時に中断で終了した点呼を取り消しても上書きしない
+    let t2 = tenant().await;
+    let emp2 = employee(t2, "段階 三郎").await;
+    baseline(t2, emp2).await;
+    set_vitals_action(t2, "cancel").await;
+    let d2 = vitals_interrupted(&app, t2, emp2).await;
+    let recs = records(d2).await.len();
+    let g = send(
+        &app,
+        "POST",
+        &format!("/api/tenko/sessions/{d2}/cancel"),
+        t2,
+        Some(json!({ "reason": "乗務員が最初からやり直した" })),
+    )
+    .await;
+    refused(g);
+    assert_eq!(session_cols(d2).await, closed_cols);
+    assert_eq!(records(d2).await.len(), recs);
+
+    // 進行中の点呼の取り消しは今どおり通る
+    let live = sess(t, emp, "pre_operation", "自動点呼", "medical_pending", &[]).await;
+    assert_eq!(cancel_of(live).await.status, 200);
+    assert_eq!(session_status(live).await, "cancelled");
 }

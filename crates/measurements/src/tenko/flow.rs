@@ -78,6 +78,7 @@ use uuid::Uuid;
 
 use super::fire::{Event, PendingFire};
 use super::normal::{pending_event, REMOTE_TENKO_PENDING, TENKO_METHOD_IT, TENKO_METHOD_NORMAL};
+use super::phase::{phase, TenkoPhase};
 use super::record::{
     close_with_record, employee_name, write_record, TenkoSession, MEASUREMENT_JOIN,
     RETURNING_SESSION, SESSION_COLUMNS,
@@ -342,6 +343,8 @@ pub struct SessionFilter {
     pub device_id: Option<String>,
     /// 営業所に所属する端末 (`tenko_office_devices`) の測定で絞る (1 台が複数の営業所に所属できる)
     pub office_id: Option<Uuid>,
+    /// 段階で絞る (カンマ区切りで複数。[`super::phase::parse_filter`]。知らない名前は 400)
+    pub phase: Option<String>,
     pub page: Option<i64>,
     pub per_page: Option<i64>,
 }
@@ -360,6 +363,8 @@ pub struct ListedSession {
     pub child_session_id: Option<Uuid>,
     /// 中断した点呼の中断した段 (= 続きを始める段。[`interrupted_stage`])。`interrupted` でない・決まらなければ null
     pub interrupted_stage: Option<String>,
+    /// 点呼の段階 ([`phase`]。Refs alc-app#676)
+    pub phase: TenkoPhase,
 }
 
 impl TxOutput for ListedSession {}
@@ -399,9 +404,11 @@ pub mod sql {
 
     /// 一覧の絞り込み。$1 tenant_id / $2 employee_id / $3 status / $4 tenko_type / $5 tenko_method /
     /// $6 judgment_pending (true のときだけ未判定に絞る) / $7 date_from / $8 date_to / $9 device_id /
-    /// $10 office_id (その営業所に所属する端末の測定。1 台が複数の営業所に所属できるので IN で見る)。
+    /// $10 office_id (その営業所に所属する端末の測定。1 台が複数の営業所に所属できるので IN で見る) /
+    /// $11 段階の名前の配列 (NULL なら絞らない。[`super::super::phase::sql::PHASE`])。
     /// セッションの別名は `s`、測定は [`MEASUREMENT_JOIN`] の `m`
-    pub const WHERE: &str = "s.tenant_id = $1 \
+    pub const WHERE: &str = concatcp!(
+        "s.tenant_id = $1 \
          AND ($2::uuid IS NULL OR s.employee_id = $2) \
          AND ($3::text IS NULL OR s.status = $3) \
          AND ($4::text IS NULL OR s.tenko_type = $4) \
@@ -411,7 +418,11 @@ pub mod sql {
          AND ($8::timestamptz IS NULL OR s.started_at <= $8) \
          AND ($9::text IS NULL OR m.device_id = $9) \
          AND ($10::uuid IS NULL OR m.device_id IN (SELECT d.device_id FROM alc_api.tenko_office_devices d \
-             WHERE d.tenant_id = s.tenant_id AND d.office_id = $10))";
+             WHERE d.tenant_id = s.tenant_id AND d.office_id = $10)) \
+         AND ($11::text[] IS NULL OR ",
+        super::super::phase::sql::PHASE,
+        " = ANY($11::text[]))"
+    );
 
     pub const COUNT: &str = concatcp!(
         "SELECT COUNT(*) FROM alc_api.tenko_sessions s",
@@ -420,7 +431,7 @@ pub mod sql {
         WHERE
     );
 
-    /// $11 件数 / $12 飛ばす件数。最後の 2 列は測定の端末 ([`LIST_DEVICE_COL`]) と写した血圧の時刻 ([`LIST_BP_MEASURED_AT_COL`])
+    /// $12 件数 / $13 飛ばす件数。最後の 2 列は測定の端末 ([`LIST_DEVICE_COL`]) と写した血圧の時刻 ([`LIST_BP_MEASURED_AT_COL`])
     pub const LIST: &str = concatcp!(
         "SELECT ",
         SESSION_COLUMNS,
@@ -430,7 +441,7 @@ pub mod sql {
         MEASUREMENT_JOIN,
         " WHERE ",
         WHERE,
-        " ORDER BY s.created_at DESC LIMIT $11 OFFSET $12"
+        " ORDER BY s.created_at DESC LIMIT $12 OFFSET $13"
     );
 
     /// [`LIST`] の端末の列の位置 ([`SESSION_COLUMNS`] の直後)
@@ -606,11 +617,13 @@ pub mod sql {
         RETURNING_SESSION
     );
 
-    /// $1 reason / $2 alternative_measure (無ければ既存の値を保つ) / $3 id / $4 tenant_id
+    /// $1 reason / $2 alternative_measure (無ければ既存の値を保つ) / $3 id / $4 tenant_id。
+    /// 終わった点呼と中断 (段階の A〜D は status が `interrupted`) は上書きしない (口の判定 [`super::cancel_handler`] と二重の守り。
+    /// 当たらなければ 0 行)
     pub const CANCEL: &str = concatcp!(
         "WITH s AS (UPDATE alc_api.tenko_sessions SET status = 'cancelled', cancel_reason = $1, completed_at = NOW(), \
              alternative_measure = COALESCE($2, alternative_measure), updated_at = NOW() \
-         WHERE id = $3 AND tenant_id = $4",
+         WHERE id = $3 AND tenant_id = $4 AND status NOT IN ('completed', 'cancelled', 'interrupted')",
         RETURNING_SESSION
     );
 
@@ -696,10 +709,15 @@ pub mod sql {
          FROM alc_api.tenko_settings WHERE tenant_id = $1";
 
     /// 体温・血圧の許容外で中断した点呼を、乗務員の「遠隔点呼へ移行」で自己申告の段へ戻す (続けて [`ESCALATE`])。
-    /// $1 id / $2 tenant_id
-    pub const REOPEN_FOR_REMOTE: &str = "UPDATE alc_api.tenko_sessions \
+    /// $1 id / $2 tenant_id。段階が中断中 (A) の点呼だけ ([`super::super::phase::sql::PHASE`] と同じ見分け方。
+    /// 中断で終了 (D)・子で続けた親 (C)・再開済み (B) は生き返らせない。口の判定と二重の守り。当たらなければ 0 行)
+    pub const REOPEN_FOR_REMOTE: &str = concatcp!(
+        "UPDATE alc_api.tenko_sessions s \
          SET status = 'self_declaration_pending', updated_at = NOW() \
-         WHERE id = $1 AND tenant_id = $2 AND status = 'interrupted'";
+         WHERE s.id = $1 AND s.tenant_id = $2 AND ",
+        super::super::phase::sql::PHASE,
+        " = 'interrupted'"
+    );
 
     pub const ESCALATE: &str = concatcp!(
         "WITH s AS (UPDATE alc_api.tenko_sessions SET tenko_method = '遠隔点呼', escalated_to_remote_at = NOW(), \
@@ -895,6 +913,8 @@ pub struct SessionWithStandBp {
     pub child_session_id: Option<Uuid>,
     /// 中断した点呼の中断した段 (= 続きを始める段。[`interrupted_stage`])。`interrupted` でない・決まらなければ null
     pub interrupted_stage: Option<String>,
+    /// 点呼の段階 ([`phase`]。一覧の要素と同じ。Refs alc-app#676)
+    pub phase: TenkoPhase,
 }
 
 /// 体温の基準値と許容幅 (`GET /tenko/sessions/{id}` の `temperature_baseline`)
@@ -1092,6 +1112,20 @@ pub fn safety_judgment(
         judged_at: now,
         medical_diffs: Some(diffs),
     }
+}
+
+/// 中断の点呼 (段階の A〜D) への取消・遠隔点呼への移行を断る 409 の名前 (Refs alc-app#676)
+pub const SESSION_INTERRUPTED: &str = "session_interrupted";
+
+/// 中断の点呼 (段階の A〜D) への取消・遠隔点呼への移行の 409 `session_interrupted`
+pub fn session_interrupted() -> Flow {
+    Flow::Api((
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": SESSION_INTERRUPTED,
+            "message": "中断した点呼は取り消し・遠隔点呼への移行ができません",
+        })),
+    ))
 }
 
 /// 乗務員の側がもう進められない status か (rust の `is_terminal_tenko_status` に判定待ちを足した。中断・自己再開で弾く)
@@ -1580,6 +1614,10 @@ async fn list_handler(
     Query(filter): Query<SessionFilter>,
 ) -> Result<Json<SessionsResponse>, StatusCode> {
     let (page, per_page, offset) = paging(filter.page, filter.per_page);
+    // 段階の絞り込みの名前は DB へ行く前に確かめる (知らない名前は 400。本文なし)
+    if super::phase::parse_filter(filter.phase.as_deref()).is_err() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let mut pg = state.pg.lock().await;
     let dev = dev.get();
     let (total, sessions) = list(&mut pg, tenant_id, dev, filter, per_page, offset)
@@ -1606,7 +1644,9 @@ pub async fn list(
         Box::pin(async move {
             set_device_dev(tx, dev).await?;
             let pending = f.judgment_pending;
-            let args: [Arg; 10] = [
+            // 口で確かめ済み (知らない名前は絞らない側に倒さず、ここでは来ない)
+            let phases = super::phase::parse_filter(f.phase.as_deref()).unwrap_or_default();
+            let args: [Arg; 11] = [
                 (&tenant_id, Type::UUID),
                 (&f.employee_id, Type::UUID),
                 (&f.status, Type::TEXT),
@@ -1617,6 +1657,7 @@ pub async fn list(
                 (&f.date_to, Type::TIMESTAMPTZ),
                 (&f.device_id, Type::TEXT),
                 (&f.office_id, Type::UUID),
+                (&phases, Type::TEXT_ARRAY),
             ];
             let total: i64 = tx.query_typed_one(sql::COUNT, &args).await?.get(0);
             let mut list_args: Vec<Arg> = args.to_vec();
@@ -1625,13 +1666,18 @@ pub async fn list(
             let rows = tx.query_typed(sql::LIST, &list_args).await?;
             let mut sessions: Vec<ListedSession> = rows
                 .iter()
-                .map(|r| ListedSession {
-                    session: TenkoSession::from_row(r),
-                    device_id: r.get(sql::LIST_DEVICE_COL),
-                    bp_measured_at: r.get(sql::LIST_BP_MEASURED_AT_COL),
-                    parent_session_id: r.get(sql::LIST_PARENT_COL),
-                    child_session_id: r.get(sql::LIST_PARENT_COL + 1),
-                    interrupted_stage: None,
+                .map(|r| {
+                    let session = TenkoSession::from_row(r);
+                    let child_session_id: Option<Uuid> = r.get(sql::LIST_PARENT_COL + 1);
+                    ListedSession {
+                        phase: phase(&session, child_session_id.is_some()),
+                        session,
+                        device_id: r.get(sql::LIST_DEVICE_COL),
+                        bp_measured_at: r.get(sql::LIST_BP_MEASURED_AT_COL),
+                        parent_session_id: r.get(sql::LIST_PARENT_COL),
+                        child_session_id,
+                        interrupted_stage: None,
+                    }
                 })
                 .collect();
             // 中断した段: 携行品のマスタの有無は中断した点呼が頁に在るときだけ、要求ごとに 1 回数える
@@ -1702,13 +1748,15 @@ async fn get_handler(
                 } else {
                     None
                 };
+                let child_session_id: Option<Uuid> = family.get(1);
                 Ok(Flow::Got(Box::new(SessionWithStandBp {
+                    phase: phase(&session, child_session_id.is_some()),
                     session,
                     stand_bp,
                     temperature_baseline,
                     bp_measured_at,
                     parent_session_id: family.get(0),
-                    child_session_id: family.get(1),
+                    child_session_id,
                     interrupted_stage,
                 })))
             })
@@ -2304,11 +2352,16 @@ async fn escalate_from_vitals_interrupt(
     vitals: &'static str,
     at: DateTime<Utc>,
 ) -> Result<Flow, Error> {
-    tx.execute_typed(
-        sql::REOPEN_FOR_REMOTE,
-        &[(&id, Type::UUID), (&tenant_id, Type::UUID)],
-    )
-    .await?;
+    // 中断中 (A) でなければ 0 行 (口の判定と二重の守り)。そのときは切り替えずに断る
+    let reopened = tx
+        .execute_typed(
+            sql::REOPEN_FOR_REMOTE,
+            &[(&id, Type::UUID), (&tenant_id, Type::UUID)],
+        )
+        .await?;
+    if reopened == 0 {
+        return Ok(session_interrupted());
+    }
     let reason = vitals.to_owned();
     let s = one(
         tx,
@@ -2369,6 +2422,12 @@ async fn escalate_handler(
                     || matches!(cur.status.as_str(), "completed" | "cancelled")
                 {
                     return Ok(StatusCode::BAD_REQUEST.into());
+                }
+                // 中断の点呼で受けるのは中断中 (A) だけ。再開済み (B)・子で続けた親 (C。親は再開の欄を持つので子を
+                // 見なくても B と同じく弾かれる)・中断で終了 (D) は 409 (終わった点呼を生き返らせない。Refs alc-app#676)
+                let p = phase(&cur, false);
+                if p.is_interrupt() && p != TenkoPhase::Interrupted {
+                    return Ok(session_interrupted());
                 }
                 // 体温・血圧の許容外で中断した点呼で乗務員が「遠隔点呼へ移行」を選んだ: 自己申告の段へ戻して遠隔点呼へ
                 // 切り替える (同じ transaction)。理由は本文ではなく中断の理由の語 ([`escalated_for_vitals`] が見る)
@@ -2553,6 +2612,11 @@ async fn cancel_handler(
                 let judging = cur.status == JUDGMENT_PENDING && cur.tenko_method != REMOTE;
                 if closed || judging {
                     return Ok(StatusCode::BAD_REQUEST.into());
+                }
+                // 中断の点呼 (中断中・再開済み・子で続けた親・中断で終了) は取り消さない (中断の記録を上書きしない。
+                // 終えるのは close-interrupted。ユーザー決定 2026-12-16。Refs alc-app#676)。受けるのは進行中と遠隔点呼の判定待ち
+                if phase(&cur, false).is_interrupt() {
+                    return Ok(session_interrupted());
                 }
                 let args: [Arg<'_>; 4] = [
                     (&body.reason, Type::TEXT),

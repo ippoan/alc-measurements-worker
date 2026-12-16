@@ -144,6 +144,11 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
   空なら既定文 `vitals_cancel_texts`) と終了者 = 点呼の責任者 (`responsible_manager_name`。自動点呼にも責任者が居る) を書く (record_data にも入る。ユーザー決定 2026-12-16)。
   一覧の要素と `GET /api/tenko/sessions/{id}` は `interrupted_stage` (中断した段 = `child_start` の status。`interrupted` でなければ null) を足す
   (`ListedSession`・`SessionWithStandBp`。`TenkoSession` には足さない = record_data は変わらない。携行品のマスタは要求ごとに 1 回だけ数える)。
+  **点呼の段階 `phase`** (`tenko/phase.rs` の `phase` 1 つで決める。Refs yhonda-ohishi-alc/alc-app#676): `in_progress`・`judgment_pending`・`completed`・`cancelled` と、
+  `interrupted` の行の 4 つ = `interrupt_closed` (D。`interrupt_closed_at` あり、最優先)・`continued` (C。子の点呼がある)・`resumed_waiting` (B。`manager_resumed`)・`interrupted` (A。それ以外)。
+  一覧の要素と 1 件取得に `phase` を足し (`TenkoSession` には足さない)、一覧は `?phase=` (カンマ区切り。知らない名前は 400) で絞る (SQL は `phase::sql::PHASE`。DB テストが関数と一致を見る)。
+  `cancel` は中断 (A〜D) を 409 `session_interrupted` (完了・取消済み・IT点呼の判定待ちは今の 400)、`escalate-remote` は中断中 (A) だけ受け B〜D は 409 `session_interrupted`。
+  `sql::CANCEL`・`REOPEN_FOR_REMOTE` の WHERE にも同じ条件 (二重の守り。移行の 0 行は 409)。`cancelled` の行は `interrupt_closed_at` があっても `cancelled`。
 - アルコールの段は測定の保存 (`PUT /measurements/{id}` の `tenko_session_id`) で**測定の行の値から**進める。アルコールの結果を本文で受ける
   段の口 (`PUT …/alcohol`) は消した (足し直さない)。
 - 遠隔点呼 (最後の段) と IT点呼 (測定の保存・確定の口) は、完了する結果でも `judgment_pending` (alc-migrations 195) で作り、記録は判定で書く。
@@ -173,6 +178,6 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
   `/internal/webhooks/fire` へ渡す (Service Binding `ALC_TENKO`。本番 `alc-tenko`・staging `alc-tenko-staging`)。dev の要求は渡さない。
   点呼通知 (Refs yhonda-ohishi-alc/alc-app#676): 遠隔点呼を指示の確認・運行報告で判定待ちにしたら `remote_tenko_pending` (`it_tenko_pending` と同じ本文。`tenko::normal::pending_event`。切り替えた対面点呼・押し直しの 400 では渡さない)。
   判定前が IT点呼・遠隔点呼の判定 (判定待ちを閉じる・先に閉じた記録への判定の両方。OK も NG も) は `tenko_judged` (`data`: session_id・employee_id・employee_name・tenko_type・tenko_method・judgment・judged_by_name・judgment_method・reason・alternative_measure。`judgment::judged_event`)。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 74・api_db 16・files_db 22・normal_tenko_db 30・alert_db 33・deferred_tenko_db 14・bp_db 14・report_db 17・bp_settings_db 22・upload_db 2・tenko_flow_db 59) はテストを足したら上げる。
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 78・api_db 16・files_db 22・normal_tenko_db 30・alert_db 33・deferred_tenko_db 14・bp_db 14・report_db 17・bp_settings_db 22・upload_db 2・tenko_flow_db 61) はテストを足したら上げる。
 - public repo: ホスト名・account ID・tenant UUID・Hyperdrive の設定の ID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-trouble-worker と同じ rev)。
