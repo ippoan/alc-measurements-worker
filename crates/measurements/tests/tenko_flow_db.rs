@@ -549,7 +549,7 @@ async fn pre_operation_auto_flow_writes_record() {
 }
 
 /// 開発用の端末は予定なしでも `自動点呼` を名乗れば、その場で開発用の予定を作って自動点呼で始める。
-/// 本番の端末が名乗っても無視し、予定なしは遠隔点呼のまま
+/// 本番の端末が名乗っても予定は作らず、409 `schedule_required` (遠隔点呼にしない)
 #[tokio::test]
 async fn dev_device_starts_auto_without_schedule() {
     let app = app().await;
@@ -617,17 +617,119 @@ async fn dev_device_starts_auto_without_schedule() {
         (json!("identity_verified"), json!("自動点呼"))
     );
 
-    // 本番の端末は名乗っても遠隔点呼 (予定は作らない)
-    let prod = send(&app, "POST", "/api/tenko/sessions/start", t, Some(body))
-        .await
-        .json();
+    // 本番の端末は名乗っても予定を作らず 409 (遠隔点呼にもしない)
+    let prod = send(&app, "POST", "/api/tenko/sessions/start", t, Some(body)).await;
     assert_eq!(
-        (prod["tenko_method"].clone(), prod["schedule_id"].clone()),
-        (json!("遠隔点呼"), Value::Null)
+        (prod.status, prod.json()["error"].clone()),
+        (409, json!("schedule_required"))
     );
 }
 
-/// 業務後の遠隔点呼 (予定なし): アルコール → 運行報告 (指示が無ければ判定待ち)。報告は webhook を積む。
+/// 点呼の方法は開始の本文 `tenko_method` で明示し、予定の有無から推し量らない (ユーザー決定 2026-12-16)。
+/// 自動点呼は予定必須 (409 `schedule_required`)、遠隔点呼は予定を結ばない (400 `schedule_not_allowed_for_remote`。
+/// 予定は消費しない)、方法なし (古い画面) は予定ありで自動点呼・予定なしは 409。断るときは何も作らない
+#[tokio::test]
+async fn start_method_is_explicit() {
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "方法 明示").await;
+    let sessions = || async move {
+        admin()
+            .await
+            .query_one(
+                "SELECT count(*) FROM alc_api.tenko_sessions WHERE tenant_id = $1",
+                &[&t],
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+    };
+    let consumed = |sch: Uuid| async move {
+        admin()
+            .await
+            .query_one(
+                "SELECT consumed FROM alc_api.tenko_schedules WHERE id = $1",
+                &[&sch],
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+    };
+    let start = |body: Value| {
+        let app = &app;
+        async move { send(app, "POST", "/api/tenko/sessions/start", t, Some(body)).await }
+    };
+    let sch = schedule(t, emp, "post_operation", None).await;
+
+    // 断る 4 通り: 何も作らず、予定も消費しない
+    for (body, status, error) in [
+        (
+            json!({ "employee_id": emp, "tenko_type": "post_operation", "tenko_method": "自動点呼" }),
+            409,
+            "schedule_required",
+        ),
+        (
+            json!({ "employee_id": emp, "tenko_type": "post_operation" }),
+            409,
+            "schedule_required",
+        ),
+        (
+            json!({ "schedule_id": sch, "employee_id": emp, "tenko_method": "遠隔点呼" }),
+            400,
+            "schedule_not_allowed_for_remote",
+        ),
+        (
+            json!({ "schedule_id": sch, "employee_id": emp, "tenko_method": "通常点呼" }),
+            400,
+            "invalid_tenko_method",
+        ),
+    ] {
+        let got = start(body).await;
+        let j = got.json();
+        assert_eq!((got.status, j["error"].clone()), (status, json!(error)));
+        assert!(j["message"].as_str().is_some_and(|m| !m.is_empty()));
+    }
+    assert_eq!(sessions().await, 0);
+    assert!(!consumed(sch).await);
+
+    // 遠隔点呼: 予定が在っても結ばない・消費しない
+    let remote = start(
+        json!({ "employee_id": emp, "tenko_type": "post_operation", "tenko_method": "遠隔点呼" }),
+    )
+    .await;
+    assert_eq!(remote.status, 201);
+    assert_eq!(
+        (
+            remote.json()["tenko_method"].clone(),
+            remote.json()["schedule_id"].clone()
+        ),
+        (json!("遠隔点呼"), Value::Null)
+    );
+    assert!(!consumed(sch).await);
+
+    // 自動点呼を名乗って予定あり: 予定を消費して自動点呼
+    let auto =
+        start(json!({ "schedule_id": sch, "employee_id": emp, "tenko_method": "自動点呼" })).await;
+    assert_eq!(auto.status, 201);
+    assert_eq!(
+        (
+            auto.json()["tenko_method"].clone(),
+            auto.json()["schedule_id"].clone()
+        ),
+        (json!("自動点呼"), json!(sch))
+    );
+    assert!(consumed(sch).await);
+
+    // 方法なし (古い画面) で予定あり: 今までどおり自動点呼
+    let sch2 = schedule(t, emp, "post_operation", None).await;
+    let old = start(json!({ "schedule_id": sch2, "employee_id": emp })).await;
+    assert_eq!(old.status, 201);
+    assert_eq!(old.json()["tenko_method"], json!("自動点呼"));
+    assert!(consumed(sch2).await);
+    assert_eq!(sessions().await, 3);
+}
+
+/// 業務後の遠隔点呼 (方法を明示して予定を結ばない): アルコール → 運行報告 (指示が無ければ判定待ち)。報告は webhook を積む。
 /// 予定の指示があれば指示の確認へ進み、記録はまだ書かない
 #[tokio::test]
 async fn post_operation_report_and_webhook() {
@@ -639,7 +741,9 @@ async fn post_operation_report_and_webhook() {
         "POST",
         "/api/tenko/sessions/start",
         t,
-        Some(json!({ "employee_id": emp, "tenko_type": "post_operation", "location": "本社" })),
+        Some(
+            json!({ "employee_id": emp, "tenko_type": "post_operation", "tenko_method": "遠隔点呼", "location": "本社" }),
+        ),
     )
     .await;
     assert_eq!(got.status, 201);
@@ -3114,7 +3218,7 @@ async fn db_failures_are_500() {
         (
             "POST",
             "/api/tenko/sessions/start".into(),
-            Some(json!({ "employee_id": id })),
+            Some(json!({ "employee_id": id, "tenko_method": "遠隔点呼" })),
             "session start",
         ),
         (
@@ -5193,7 +5297,7 @@ async fn vehicle_number_sources() {
 }
 
 /// 業務前の自動点呼は血圧の記録が 10 日分そろっているときだけ。足りなければ予定は消費して遠隔点呼へ切り替える
-/// (escalate-remote と同じ列)。dev 端末・業務後・予定なしは切り替えない。同じ日の複数件は 1 日
+/// (escalate-remote と同じ列)。dev 端末・業務後・遠隔点呼は切り替えない。同じ日の複数件は 1 日
 #[tokio::test]
 async fn auto_pre_operation_needs_ten_days_of_bp() {
     let app = app().await;
@@ -5288,7 +5392,7 @@ async fn auto_pre_operation_needs_ten_days_of_bp() {
     assert_eq!(got.status, 201);
     assert_eq!(got.json()["tenko_method"], json!("自動点呼"));
 
-    // 業務後の予定 (0 日分) は自動点呼のまま、予定なし (遠隔点呼) も影響しない
+    // 業務後の予定 (0 日分) は自動点呼のまま、遠隔点呼 (予定を結ばない) も影響しない
     let emp = employee(t, "血圧 業務後").await;
     let sch = schedule(t, emp, "post_operation", None).await;
     let s = start(sch, emp, vec![]).await.json();
@@ -5304,7 +5408,7 @@ async fn auto_pre_operation_needs_ten_days_of_bp() {
         "POST",
         "/api/tenko/sessions/start",
         t,
-        Some(json!({ "employee_id": emp, "tenko_type": "pre_operation" })),
+        Some(json!({ "employee_id": emp, "tenko_type": "pre_operation", "tenko_method": "遠隔点呼" })),
     )
     .await;
     assert_eq!(remote.status, 201);
@@ -6181,7 +6285,7 @@ async fn start_location_from_device_offices() {
         let app = &app;
         async move {
             let h: Vec<(&str, &str)> = device.map(|d| ("X-Device-Id", d)).into_iter().collect();
-            let mut body = json!({ "employee_id": emp, "tenko_type": "post_operation" });
+            let mut body = json!({ "employee_id": emp, "tenko_type": "post_operation", "tenko_method": "遠隔点呼" });
             if !location.is_null() {
                 body["location"] = location;
             }

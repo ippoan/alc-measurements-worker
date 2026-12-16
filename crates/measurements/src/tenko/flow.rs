@@ -4,7 +4,10 @@
 //!
 //! - `GET /tenko/sessions` (`?employee_id=&status=&tenko_type=&tenko_method=&judgment_pending=&date_from=&date_to=&page=&per_page=`)・
 //!   `GET /tenko/sessions/{id}` — 一覧 (作成の新しい順) と 1 件
-//! - `POST /tenko/sessions/start` (201) — 開始 (予定ありなら予定を消費して自動点呼。予定なしは遠隔点呼)
+//! - `POST /tenko/sessions/start` (201) — 開始。**点呼の方法は本文の `tenko_method` で明示する。予定の有無から推し量らない
+//!   (ユーザー決定 2026-12-16。Refs yhonda-ohishi-alc/alc-app#676)**: `自動点呼` は予定を消費して始め (予定なしは 409
+//!   `schedule_required`)、`遠隔点呼` は予定を結ばない (予定が来たら 400 `schedule_not_allowed_for_remote`)。方法なし (古い画面) は
+//!   予定ありなら自動点呼、予定なしは 409 `schedule_required` (遠隔点呼にしない)。判定は [`start_method`]
 //! - 段: `PUT …/medical`・`…/self-declaration` (安全判定を続けて行う)・`…/daily-inspection`・`…/carrying-items`・
 //!   `…/instruction-confirm`・`…/report`・`…/escalate-remote`、`POST …/cancel`・`…/interrupt`・`…/resume`・`…/self-resume`
 //! - `POST …/close-interrupted` — 中断した点呼を「中断」のまま確定して運行管理者の確認待ちから外す (alc-migrations 262。
@@ -97,7 +100,7 @@ pub const MAX_ESCALATE_REASON_LEN: usize = 200;
 /// 判定待ち (遠隔点呼・IT点呼の乗務員の側が終わった状態。alc-migrations 195)
 pub const JUDGMENT_PENDING: &str = "judgment_pending";
 
-/// 点呼の方法 (予定ありは自動点呼、予定なしで始めると遠隔点呼)
+/// 点呼の方法。開始の本文 `tenko_method` で明示する (予定の有無から推し量らない。ユーザー決定 2026-12-16。[`start_method`])
 pub const AUTO: &str = "自動点呼";
 pub const REMOTE: &str = "遠隔点呼";
 
@@ -155,8 +158,8 @@ pub struct StartSession {
     /// 開始の前に行った本人確認の方法 (`vein` / `face`。それ以外・無しは NULL で記録する)
     #[serde(default)]
     pub identity_method: Option<String>,
-    /// 予定なしで始める点呼の方法。**開発用の端末だけ** `自動点呼` を受け、その場で開発用の予定を作って
-    /// 自動点呼として始める ([`dev_auto_schedule`])。本番の端末からは無視する (予定なしは遠隔点呼のまま)
+    /// 点呼の方法 (`自動点呼` / `遠隔点呼`。無しは古い画面)。予定の有無から推し量らず、これで決める ([`start_method`])。
+    /// 開発用の端末だけは予定なしの `自動点呼` を受け、その場で開発用の予定を作る ([`dev_auto_schedule`])
     #[serde(default)]
     pub tenko_method: Option<String>,
 }
@@ -1138,9 +1141,88 @@ pub fn is_terminal(status: &str) -> bool {
 
 /// 血圧の記録が足りず、予定から始めた自動点呼が対面点呼 (`通常点呼`) へ切り替わったセッションか。
 /// 予定なしの開始で、その場で開発用の予定を作って自動点呼にするか。開発用の端末の要求が `自動点呼` を名乗ったときだけ。
-/// 本番の端末の要求は名乗っても無視する (予定なしは遠隔点呼のまま)
+/// 本番の端末の要求は名乗っても予定を作らない (409 `schedule_required`。[`start_method`])
 pub fn dev_auto_schedule(dev_request: bool, tenko_method: Option<&str>) -> bool {
     dev_request && tenko_method == Some(AUTO)
+}
+
+/// 開始の点呼の方法 ([`start_method`] の結果)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartMethod {
+    /// 本文の予定を消費して自動点呼
+    Scheduled,
+    /// 開発用の端末が予定なしで自動点呼: その場で開発用の予定を作って消費する ([`dev_auto_schedule`])
+    DevSchedule,
+    /// 遠隔点呼 (予定を結ばない。消費も子の付け替えもしない)
+    Remote,
+}
+
+/// 開始を断る理由 ([`start_method`])
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartRefusal {
+    /// 自動点呼 (または方法なし) なのに予定が無い。409 `schedule_required`
+    ScheduleRequired,
+    /// 遠隔点呼に予定が来た。400 `schedule_not_allowed_for_remote`
+    ScheduleNotAllowedForRemote,
+    /// 知らない方法。400 `invalid_tenko_method`
+    InvalidTenkoMethod,
+}
+
+impl StartRefusal {
+    /// 応答の status と `error` の名前
+    pub fn status_and_code(self) -> (StatusCode, &'static str) {
+        match self {
+            Self::ScheduleRequired => (StatusCode::CONFLICT, "schedule_required"),
+            Self::ScheduleNotAllowedForRemote => {
+                (StatusCode::BAD_REQUEST, "schedule_not_allowed_for_remote")
+            }
+            Self::InvalidTenkoMethod => (StatusCode::BAD_REQUEST, "invalid_tenko_method"),
+        }
+    }
+
+    /// 応答の `message` (キオスクが案内に出せる文)
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::ScheduleRequired => {
+                "自動点呼の予定がありません。運行管理者に予定を入れてもらってください"
+            }
+            Self::ScheduleNotAllowedForRemote => "遠隔点呼は予定を結びつけません",
+            Self::InvalidTenkoMethod => "tenko_method は 自動点呼 か 遠隔点呼",
+        }
+    }
+
+    /// 断る応答 (`{"error","message"}`)
+    pub fn response(self) -> Response {
+        let (status, code) = self.status_and_code();
+        (
+            status,
+            Json(json!({ "error": code, "message": self.message() })),
+        )
+            .into_response()
+    }
+}
+
+/// 開始の点呼の方法を決める。**方法は開始の本文 `tenko_method` で明示させ、予定の有無から推し量らない**
+/// (ユーザー決定 2026-12-16。予定が無いだけで遠隔点呼にすると、予定と結びついて意図せず方法が変わるため)。
+/// - `自動点呼`: 予定が必須 (無ければ 409。開発用の端末だけはその場で開発用の予定を作る)
+/// - `遠隔点呼`: 予定を結ばない (来たら 400)
+/// - 方法なし (古い画面): 予定ありなら自動点呼、予定なしは 409 (遠隔点呼にしない)
+/// - ほかの値: 400
+pub fn start_method(
+    tenko_method: Option<&str>,
+    has_schedule: bool,
+    dev_request: bool,
+) -> Result<StartMethod, StartRefusal> {
+    match (tenko_method, has_schedule) {
+        (Some(AUTO) | None, true) => Ok(StartMethod::Scheduled),
+        (Some(AUTO), false) if dev_auto_schedule(dev_request, tenko_method) => {
+            Ok(StartMethod::DevSchedule)
+        }
+        (Some(AUTO) | None, false) => Err(StartRefusal::ScheduleRequired),
+        (Some(REMOTE), false) => Ok(StartMethod::Remote),
+        (Some(REMOTE), true) => Err(StartRefusal::ScheduleNotAllowedForRemote),
+        (Some(_), _) => Err(StartRefusal::InvalidTenkoMethod),
+    }
 }
 
 /// 測定から作る通常点呼 ([`super::normal`]) は予定を指さない (`schedule_id` が NULL) ので、予定が付いた `通常点呼` で区別できる。
@@ -1774,6 +1856,15 @@ async fn start_handler(
 ) -> Response {
     let device_id = device_id_from(&headers, &state.log);
     let dev_request = dev.get();
+    // 方法は本文で明示させる (予定の有無から推し量らない。ユーザー決定 2026-12-16)。断るなら DB に触れない
+    let method_kind = match start_method(
+        body.tenko_method.as_deref(),
+        body.schedule_id.is_some(),
+        dev_request,
+    ) {
+        Ok(m) => m,
+        Err(r) => return r.response(),
+    };
     let resp = run(
         state,
         tenant_id,
@@ -1782,12 +1873,12 @@ async fn start_handler(
         false,
         move |tx| {
             Box::pin(async move {
-                // 予定あり (自動点呼) / なし (遠隔点呼)
-                // 血圧の記録が足りず遠隔点呼へ切り替えた理由 (切り替えないときは None)
+                // 自動点呼 (予定を消費) / 遠隔点呼 (予定を結ばない)。どちらかは [`start_method`] で決めてある
+                // 血圧の記録が足りず対面点呼へ切り替えた理由 (切り替えないときは None)
                 let mut switch_reason: Option<String> = None;
                 // 開発用の端末が予定なしで自動点呼を始めるなら、その場で開発用の予定を作って以下は予定ありと同じに通す
-                let schedule_id = match body.schedule_id {
-                    None if dev_auto_schedule(dev_request, body.tenko_method.as_deref()) => {
+                let schedule_id = match method_kind {
+                    StartMethod::DevSchedule => {
                         let tt = body
                             .tenko_type
                             .clone()
@@ -1805,7 +1896,8 @@ async fn start_handler(
                             .get(0);
                         Some(id)
                     }
-                    other => other,
+                    StartMethod::Scheduled => body.schedule_id,
+                    StartMethod::Remote => None,
                 };
                 let (tenko_type, method, manager, vehicle) = match schedule_id {
                     Some(sid) => {
@@ -3723,6 +3815,69 @@ mod tests {
         let decl = json!({ "illness": true, "fatigue": true, "sleep_deprivation": true, "declared_at": "2026-01-01T00:00:00Z" });
         check_self_declaration(&Some(decl), &mut f);
         assert_eq!(f, vec!["illness", "fatigue", "sleep_deprivation"]);
+    }
+
+    #[test]
+    fn start_method_is_explicit_not_inferred_from_schedule() {
+        use StartMethod::*;
+        use StartRefusal::*;
+        for dev in [false, true] {
+            // 自動点呼: 予定必須 (開発用の端末だけ予定なしでその場の予定)
+            assert_eq!(start_method(Some(AUTO), true, dev), Ok(Scheduled));
+            assert_eq!(
+                start_method(Some(AUTO), false, dev),
+                if dev {
+                    Ok(DevSchedule)
+                } else {
+                    Err(ScheduleRequired)
+                }
+            );
+            // 遠隔点呼: 予定を結ばない
+            assert_eq!(start_method(Some(REMOTE), false, dev), Ok(Remote));
+            assert_eq!(
+                start_method(Some(REMOTE), true, dev),
+                Err(ScheduleNotAllowedForRemote)
+            );
+            // 方法なし (古い画面): 予定ありは自動点呼、予定なしは遠隔点呼にせず断る
+            assert_eq!(start_method(None, true, dev), Ok(Scheduled));
+            assert_eq!(start_method(None, false, dev), Err(ScheduleRequired));
+            // 知らない方法
+            for sch in [false, true] {
+                assert_eq!(
+                    start_method(Some("通常点呼"), sch, dev),
+                    Err(InvalidTenkoMethod)
+                );
+                assert_eq!(start_method(Some(""), sch, dev), Err(InvalidTenkoMethod));
+            }
+        }
+    }
+
+    #[test]
+    fn start_refusal_names_and_status() {
+        assert_eq!(
+            StartRefusal::ScheduleRequired.status_and_code(),
+            (StatusCode::CONFLICT, "schedule_required")
+        );
+        assert_eq!(
+            StartRefusal::ScheduleNotAllowedForRemote.status_and_code(),
+            (StatusCode::BAD_REQUEST, "schedule_not_allowed_for_remote")
+        );
+        assert_eq!(
+            StartRefusal::InvalidTenkoMethod.status_and_code(),
+            (StatusCode::BAD_REQUEST, "invalid_tenko_method")
+        );
+        assert_eq!(
+            StartRefusal::ScheduleRequired.message(),
+            "自動点呼の予定がありません。運行管理者に予定を入れてもらってください"
+        );
+        for r in [
+            StartRefusal::ScheduleRequired,
+            StartRefusal::ScheduleNotAllowedForRemote,
+            StartRefusal::InvalidTenkoMethod,
+        ] {
+            assert!(!r.message().is_empty());
+            assert_eq!(r.response().status(), r.status_and_code().0);
+        }
     }
 
     #[test]
