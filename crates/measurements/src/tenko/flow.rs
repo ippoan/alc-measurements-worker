@@ -493,10 +493,19 @@ pub mod sql {
          WHERE id = $1 AND tenant_id = $2";
 
     /// 乗務員のやり直しで取り消した点呼の予定を未消費に戻す。$1 session_id / $2 tenant_id
-    /// (`tenko_sessions.schedule_id` は残るので、取り消した点呼と予定の結び付きは点呼の側に残る)
-    pub const RELEASE_SCHEDULE: &str =
-        "UPDATE alc_api.tenko_schedules SET consumed = FALSE, consumed_by_session_id = NULL, updated_at = NOW() \
-         WHERE consumed_by_session_id = $1 AND tenant_id = $2";
+    /// (`tenko_sessions.schedule_id` は残るので、取り消した点呼と予定の結び付きは点呼の側に残る)。
+    /// 予定は取り消した点呼の `schedule_id` で引く。予定の `consumed_by_session_id` は開始した一番上の点呼の id で
+    /// ([`SET_CONSUMED_BY`])、中断から再開した子・孫の点呼は `schedule_id` を写すだけ ([`CREATE_CHILD`]) なので、
+    /// 戻すのは今その予定を消費している点呼が取り消した点呼の家系 (自分か、`parent_session_id` をたどった祖先) のときだけ。
+    /// 戻した後に同じ予定で始めた別の点呼の消費は、家系の外なので戻さない。`schedule_id` の無い点呼では 0 行
+    pub const RELEASE_SCHEDULE: &str = "WITH RECURSIVE up AS (\
+             SELECT id, parent_session_id FROM alc_api.tenko_sessions WHERE id = $1 AND tenant_id = $2 \
+             UNION ALL SELECT t.id, t.parent_session_id FROM alc_api.tenko_sessions t \
+             JOIN up ON t.id = up.parent_session_id AND t.tenant_id = $2) \
+         UPDATE alc_api.tenko_schedules SET consumed = FALSE, consumed_by_session_id = NULL, updated_at = NOW() \
+         WHERE tenant_id = $2 \
+         AND id = (SELECT schedule_id FROM alc_api.tenko_sessions WHERE id = $1 AND tenant_id = $2) \
+         AND consumed_by_session_id IN (SELECT id FROM up)";
 
     /// $1 session_id / $2 schedule_id / $3 tenant_id
     /// 点呼の本人確認の記録 (alc-migrations 221。自己点検表 ト①)。監視カメラの切り出しの元にもなる。
