@@ -42,7 +42,7 @@ POST は点呼方法・本人確認の方法を受けない (通常点呼・記�
 |---|---|---|
 | `/api/tenko/sessions` | GET | 一覧 (`employee_id`・`status`・`tenko_type`・`tenko_method`・`judgment_pending`・`date_from`・`date_to`・`page`・`per_page`) |
 | `/api/tenko/sessions/{id}` | GET | 1 件 |
-| `/api/tenko/sessions/start` | POST | 開始 (201。予定ありは予定を消費して自動点呼、予定なしは遠隔点呼) |
+| `/api/tenko/sessions/start` | POST | 開始 (201。方法は本文 `tenko_method` で明示し、予定の有無から推し量らない: `自動点呼` は予定必須 (無ければ 409 `schedule_required`)、`遠隔点呼` は予定を結ばない (来たら 400 `schedule_not_allowed_for_remote`)、方法なしは予定ありで自動点呼・予定なしは 409) |
 | `/api/tenko/sessions/{id}/{medical,self-declaration,daily-inspection,carrying-items,instruction-confirm,report,escalate-remote}` | PUT | 段 |
 | `/api/tenko/sessions/{id}/{cancel,interrupt,resume,self-resume}` | POST | 中止・中断・再開 (管理者)・自己再開 |
 | `/api/tenko/sessions/{id}/judgment` | POST | 運行管理者の判定 |

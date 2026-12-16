@@ -49,9 +49,12 @@ DB テストは使い捨ての postgres:17 へ。URL が無ければ失敗 (skip
   `X-Device-Id` (auth-worker が検証済みの端末 token の sub から付ける。本文からは読まない) を入れる。無ければ NULL、1〜64 字の `[A-Za-z0-9:_-]`
   でなければ NULL にして**測定は作る** (422 にしない。ログ 1 行。alc-vein-worker の `registered_device_id` と同じ規則。`measurements::device_id_from`)。`PUT` は触らない。応答の `device_id` に出る。
 
-- rust に無い開発用の端末の開始: `POST /api/tenko/sessions/start` が予定なし (`schedule_id` 無し) で本文に `tenko_method: "自動点呼"` を持ち、
-  要求が開発用の端末 (`X-Device-Dev: 1`) なら、その場で開発用の予定 (`is_dev`、運行管理者 `開発用`、業務前の指示 `開発用の点呼 (予定なしで開始)`) を
-  作って消費し、予定ありと同じ自動点呼で始める (`tenko::flow::dev_auto_schedule`)。本番の端末が名乗っても無視する (予定なしは遠隔点呼のまま)
+- **点呼の方法は開始で明示する。予定の有無から推し量らない** (ユーザー決定 2026-12-16。Refs yhonda-ohishi-alc/alc-app#676。`tenko::flow::start_method`):
+  `POST /api/tenko/sessions/start` の本文 `tenko_method` が `自動点呼` なら予定 (`schedule_id`) 必須 (無ければ 409 `schedule_required`)、
+  `遠隔点呼` なら予定を結ばない (来たら 400 `schedule_not_allowed_for_remote`。予定の消費も子の付け替えもしない)、無し (古い画面) は予定ありで
+  自動点呼・予定なしは 409 `schedule_required` (遠隔点呼にしない)、ほかの値は 400 `invalid_tenko_method`。断るときは DB に触れない
+  (本文 `{"error","message"}`)。rust に無い開発用の端末の開始: 予定なしの `自動点呼` で要求が開発用の端末 (`X-Device-Dev: 1`) なら、その場で開発用の予定
+  (`is_dev`、運行管理者 `開発用`、業務前の指示 `開発用の点呼 (予定なしで開始)`) を作って消費し、予定ありと同じ自動点呼で始める (`tenko::flow::dev_auto_schedule`)
 
 - 点呼の一覧 `GET /api/tenko/sessions` に rust に無い絞り込み `device_id` (測定の端末)・`office_id` (`tenko_office_devices` でその営業所に
   所属する端末の測定。1 台が複数の営業所に所属できるので IN で見る) と、各要素に `device_id` (測定の端末、無ければ null) を足した
@@ -152,7 +155,7 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
 - アルコールの段は測定の保存 (`PUT /measurements/{id}` の `tenko_session_id`) で**測定の行の値から**進める。アルコールの結果を本文で受ける
   段の口 (`PUT …/alcohol`) は消した (足し直さない)。
 - 遠隔点呼 (最後の段) と IT点呼 (測定の保存・確定の口) は、完了する結果でも `judgment_pending` (alc-migrations 195) で作り、記録は判定で書く。
-- 開始 (`POST /tenko/sessions/start`) は、予定ありの業務前 (自動点呼) で乗務員の血圧の記録 (東京の日付の異なり数、`BP_HISTORY_DAYS_REQUIRED` = 10) が足りないと、予定は消費して**遠隔点呼で作る** (escalate-remote と同じ `ESCALATE` の文。`remote_escalation_reason` = 「血圧の記録が 10 日分に満たない (いま N 日分)」、状態は `medical_pending`)。dev 端末は切り替えない (キオスクが警告する)。業務後・予定なしは対象外。
+- 開始 (`POST /tenko/sessions/start`) は、予定ありの業務前 (自動点呼) で乗務員の血圧の記録 (東京の日付の異なり数、`BP_HISTORY_DAYS_REQUIRED` = 10) が足りないと、予定は消費して**対面点呼 (`通常点呼`) で作る** (`sql::SWITCH_IN_PERSON`。`remote_escalation_reason` = 「血圧の記録が 10 日分に満たない (いま N 日分) ため対面点呼」、状態は `medical_pending`)。dev 端末は切り替えない (キオスクが警告する)。業務後・遠隔点呼 (予定を結ばない) は対象外。
   検知 (中止) は判定を待たずに閉じて記録する。
 - 血圧は点呼のキオスクで測らず測定台で測る (業務前 七・八・十)。`PUT …/medical` は本文に血圧が無ければ、乗務員の最新の血圧
   (`sql::LATEST_BP`。測定台の測定) が血圧の有効時間内なら点呼の測定に写し (血圧の時刻は `bp_measured_at`)、差と安全判定に使う。
@@ -178,6 +181,6 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
   `/internal/webhooks/fire` へ渡す (Service Binding `ALC_TENKO`。本番 `alc-tenko`・staging `alc-tenko-staging`)。dev の要求は渡さない。
   点呼通知 (Refs yhonda-ohishi-alc/alc-app#676): 遠隔点呼を指示の確認・運行報告で判定待ちにしたら `remote_tenko_pending` (`it_tenko_pending` と同じ本文。`tenko::normal::pending_event`。切り替えた対面点呼・押し直しの 400 では渡さない)。
   判定前が IT点呼・遠隔点呼の判定 (判定待ちを閉じる・先に閉じた記録への判定の両方。OK も NG も) は `tenko_judged` (`data`: session_id・employee_id・employee_name・tenko_type・tenko_method・judgment・judged_by_name・judgment_method・reason・alternative_measure。`judgment::judged_event`)。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 78・api_db 16・files_db 22・normal_tenko_db 30・alert_db 33・deferred_tenko_db 14・bp_db 14・report_db 17・bp_settings_db 22・upload_db 2・tenko_flow_db 61) はテストを足したら上げる。
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 80・api_db 16・files_db 22・normal_tenko_db 30・alert_db 33・deferred_tenko_db 14・bp_db 14・report_db 17・bp_settings_db 22・upload_db 2・tenko_flow_db 62) はテストを足したら上げる。
 - public repo: ホスト名・account ID・tenant UUID・Hyperdrive の設定の ID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-trouble-worker と同じ rev)。
