@@ -493,10 +493,18 @@ pub mod sql {
          WHERE id = $1 AND tenant_id = $2";
 
     /// 乗務員のやり直しで取り消した点呼の予定を未消費に戻す。$1 session_id / $2 tenant_id
-    /// (`tenko_sessions.schedule_id` は残るので、取り消した点呼と予定の結び付きは点呼の側に残る)
+    /// (`tenko_sessions.schedule_id` は残るので、取り消した点呼と予定の結び付きは点呼の側に残る)。
+    /// 予定の消費は今生きている点呼を指す (子の点呼を作ると [`MOVE_CONSUMED_BY`] で子へ付け替える) ので、
+    /// 子のやり直しでも戻り、中断のまま残った親を取り消しても予定は動かない
     pub const RELEASE_SCHEDULE: &str =
         "UPDATE alc_api.tenko_schedules SET consumed = FALSE, consumed_by_session_id = NULL, updated_at = NOW() \
          WHERE consumed_by_session_id = $1 AND tenant_id = $2";
+
+    /// 中断した点呼 (親) の続きの子を作ったら、予定の消費を親から子へ付け替える ([`CREATE_CHILD`] と同じ transaction)。
+    /// 予定を使っている点呼 = 今生きている点呼にそろえる。$1 子の id / $2 親の id / $3 tenant_id
+    pub const MOVE_CONSUMED_BY: &str =
+        "UPDATE alc_api.tenko_schedules SET consumed_by_session_id = $1, updated_at = NOW() \
+         WHERE tenant_id = $3 AND consumed_by_session_id = $2";
 
     /// $1 session_id / $2 schedule_id / $3 tenant_id
     /// 点呼の本人確認の記録 (alc-migrations 221。自己点検表 ト①)。監視カメラの切り出しの元にもなる。
@@ -3153,6 +3161,16 @@ async fn self_resume_handler(
                         (&start.keep_declaration, Type::BOOL),
                         (&start.keep_inspection, Type::BOOL),
                         (&start.keep_carrying, Type::BOOL),
+                        (&id, Type::UUID),
+                        (&tenant_id, Type::UUID),
+                    ],
+                )
+                .await?;
+                // 予定の消費を親から子へ付け替える (子のやり直しの取消で予定を戻せるように)
+                tx.execute_typed(
+                    sql::MOVE_CONSUMED_BY,
+                    &[
+                        (&s.id, Type::UUID),
                         (&id, Type::UUID),
                         (&tenant_id, Type::UUID),
                     ],

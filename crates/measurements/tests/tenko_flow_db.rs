@@ -6967,6 +6967,87 @@ async fn driver_restart_cancel_releases_schedule() {
     assert_eq!(schedule_consumption(sch).await, (true, Some(second)));
 }
 
+/// 予定から始めた点呼 P を中断 → 運行管理者が再開 → キオスクで続きの子 C を作る。→ (P, C)。
+/// 子を作ると予定の消費は P から C へ付け替わる
+async fn scheduled_parent_and_child(app: &App, t: Uuid, emp: Uuid, sch: Uuid) -> (Uuid, Uuid) {
+    let got = start_scheduled(app, t, sch, emp).await;
+    assert_eq!(got.status, 201);
+    let parent: Uuid = got.json()["id"].as_str().unwrap().parse().unwrap();
+    let u = |step: &str| format!("/api/tenko/sessions/{parent}/{step}");
+    let reason = || Some(json!({ "reason": "体調", "resumed_by_name": "運行 太郎" }));
+    let i = send_h(app, "POST", &u("interrupt"), t, &admin_headers(), reason()).await;
+    assert_eq!(
+        (i.status, i.json()["status"].clone()),
+        (200, json!("interrupted"))
+    );
+    let r = send_h(app, "POST", &u("resume"), t, &admin_headers(), reason()).await;
+    assert_eq!(
+        (r.status, r.json()["status"].clone()),
+        (200, json!("interrupted"))
+    );
+    let body = json!({ "reason": "再開", "identity": { "employee_id": emp, "method": "vein" } });
+    let c = send_h(
+        app,
+        "POST",
+        &u("self-resume"),
+        t,
+        &[("X-Device-Id", "kiosk-1")],
+        Some(body),
+    )
+    .await;
+    assert_eq!(c.status, 200);
+    let c = c.json();
+    assert_eq!(
+        (c["parent_session_id"].clone(), c["schedule_id"].clone()),
+        (json!(parent), json!(sch))
+    );
+    let child: Uuid = c["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(schedule_consumption(sch).await, (true, Some(child)));
+    (parent, child)
+}
+
+// 中断から再開した子の点呼を「最初からやり直す」で取り消しても、予定を未消費に戻す (子を作るときに予定の消費を
+// 子へ付け替えるので、子の id で戻せる)。親の中断の点呼には触らない (運行管理者の確認待ちに残る)。同じ予定で新しく始められる
+#[tokio::test]
+async fn driver_restart_cancel_of_child_releases_schedule() {
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "やり直し 次郎").await;
+    bp_history(t, emp, 10).await;
+    let sch = schedule(t, emp, "pre_operation", Some("安全運転")).await;
+    let (parent, child) = scheduled_parent_and_child(&app, t, emp, sch).await;
+
+    cancel(&app, t, &child.to_string(), "乗務員が最初からやり直した").await;
+    assert_eq!(schedule_consumption(sch).await, (false, None));
+    assert_eq!(session_status(parent).await, "interrupted");
+
+    let again = start_scheduled(&app, t, sch, emp).await;
+    assert_eq!(again.status, 201);
+    let next: Uuid = again.json()["id"].as_str().unwrap().parse().unwrap();
+    assert!(next != parent && next != child);
+    assert_eq!(schedule_consumption(sch).await, (true, Some(next)));
+}
+
+// 子のやり直しで戻した予定を新しい点呼 N が消費した後に、中断のまま残っていた親 P をやり直しの理由で取り消しても、
+// 予定は N の消費のまま (予定は P を指していない)
+#[tokio::test]
+async fn restart_cancel_of_stale_parent_keeps_new_consumer() {
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "やり直し 三郎").await;
+    bp_history(t, emp, 10).await;
+    let sch = schedule(t, emp, "pre_operation", Some("安全運転")).await;
+    let (parent, child) = scheduled_parent_and_child(&app, t, emp, sch).await;
+
+    cancel(&app, t, &child.to_string(), "乗務員が最初からやり直した").await;
+    let again = start_scheduled(&app, t, sch, emp).await;
+    assert_eq!(again.status, 201);
+    let next: Uuid = again.json()["id"].as_str().unwrap().parse().unwrap();
+
+    cancel(&app, t, &parent.to_string(), "乗務員が最初からやり直した").await;
+    assert_eq!(schedule_consumption(sch).await, (true, Some(next)));
+}
+
 // やり直し以外の理由の取消は、今までどおり予定を消費したまま (同じ予定ではもう始められない)
 #[tokio::test]
 async fn other_cancel_keeps_schedule_consumed() {
