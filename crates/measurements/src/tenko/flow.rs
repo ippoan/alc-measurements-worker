@@ -2252,22 +2252,20 @@ async fn medical_handler(
                     ],
                 )
                 .await?;
-                // 許容外の切り替えは運行管理者へ知らせる (測定台の血圧が無い切り替えは知らせない)。企業設定 ② 自動で遠隔は
-                // 安全判定の不合格も出すが、同じ出来事のメールは tenko_escalated が出すので mail: false
+                // 許容外の切り替え (許容外の語で切り替わるのは企業設定 ② 自動で遠隔だけ) は運行管理者へ知らせる (測定台の血圧が
+                // 無い切り替えは知らせない)。安全判定の不合格も出すが、同じ出来事のメールは tenko_escalated が出すので mail: false
                 let mut events = Vec::new();
                 if escalated_for_vitals(Some(&reason)) {
                     events.push(escalated_event(tx, &s, &reason, at).await?);
-                    if auto_remote {
-                        let judgment = safety_judgment(&s, bl.as_ref(), at);
-                        let name = employee_name(tx, tenant_id, s.employee_id).await?;
-                        events.push(safety_judgment_fail(
-                            &s,
-                            name,
-                            &judgment.failed_items,
-                            at,
-                            Mail::Off,
-                        ));
-                    }
+                    let judgment = safety_judgment(&s, bl.as_ref(), at);
+                    let name = employee_name(tx, tenant_id, s.employee_id).await?;
+                    events.push(safety_judgment_fail(
+                        &s,
+                        name,
+                        &judgment.failed_items,
+                        at,
+                        Mail::Off,
+                    ));
                 }
                 // 体温なしで受けた点呼は、遠隔点呼として体温を測るところから
                 let s = back_to_medical_if_no_temperature(tx, s).await?;
