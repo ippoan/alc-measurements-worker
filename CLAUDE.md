@@ -184,6 +184,8 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
   `/internal/webhooks/fire` へ渡す (Service Binding `ALC_TENKO`。本番 `alc-tenko`・staging `alc-tenko-staging`)。dev の要求は渡さない。
   点呼通知 (Refs yhonda-ohishi-alc/alc-app#676): 遠隔点呼を指示の確認・運行報告で判定待ちにしたら `remote_tenko_pending` (`it_tenko_pending` と同じ本文。`tenko::normal::pending_event`。切り替えた対面点呼・押し直しの 400 では渡さない)。
   判定前が IT点呼・遠隔点呼の判定 (判定待ちを閉じる・先に閉じた記録への判定の両方。OK も NG も) は `tenko_judged` (`data`: session_id・employee_id・employee_name・tenko_type・tenko_method・judgment・judged_by_name・judgment_method・reason・alternative_measure。`judgment::judged_event`)。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 80・api_db 16・files_db 22・normal_tenko_db 30・alert_db 33・deferred_tenko_db 14・bp_db 14・report_db 17・bp_settings_db 22・upload_db 2・tenko_flow_db 62) はテストを足したら上げる。
+  点呼の出来事の 4 種 (`tenko_completed`・`tenko_cancelled`・`safety_judgment_fail`・`equipment_failure`。Refs ippoan/alc-app#1088) の本文は `tenko/events.rs` の 1 か所で組む。
+  1 つの出来事から 2 つのイベントが出るときはメールを出さない方の本文の直下に `"mail": false` (`events::Mail::Off`) を入れ、メールを 1 通にする (Webhook は両方)。
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 86・api_db 16・files_db 22・normal_tenko_db 30・alert_db 33・deferred_tenko_db 14・bp_db 14・report_db 17・bp_settings_db 22・upload_db 2・tenko_flow_db 62) はテストを足したら上げる。
 - public repo: ホスト名・account ID・tenant UUID・Hyperdrive の設定の ID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-trouble-worker と同じ rev)。
