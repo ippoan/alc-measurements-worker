@@ -22,6 +22,9 @@ use tokio_postgres::types::Type;
 use tokio_postgres::{Error, Row};
 use uuid::Uuid;
 
+use super::events::{equipment_failure, Failure};
+use super::fire::Event;
+
 /// 点呼セッションの行 (rust の `alc_tenko::models::TenkoSession`)。**欄の名前と型は rust と同じにする** —
 /// 点呼記録の `record_data` はこの値の JSON、`record_hash` はその SHA-256。
 /// 表の `is_dev` は rust の行型に無いので読まない (record_data にも入らない)。列の読み順は [`SESSION_COLUMNS`]
@@ -468,10 +471,11 @@ pub const SP_CLOSE: Savepoint = Savepoint {
 };
 
 /// 記録が書けなかったことを機器故障 (`measurement_recording_failed`) として残す (業務前 二十一・二十二)。
-/// $1 tenant_id / $2 session_id
+/// 記録した行を返す (イベント [`super::events::EQUIPMENT_FAILURE`] に載せる)。$1 tenant_id / $2 session_id
 pub const INSERT_RECORD_FAILURE: &str = "INSERT INTO alc_api.equipment_failures \
          (tenant_id, failure_type, description, detected_by, session_id) \
-     VALUES ($1, 'measurement_recording_failed', '点呼の記録を保存できませんでした', 'alc-measurements', $2)";
+     VALUES ($1, 'measurement_recording_failed', '点呼の記録を保存できませんでした', 'alc-measurements', $2) \
+     RETURNING id, failure_type, description, affected_device, detected_at";
 
 /// 記録が書けなかったときの応答 (500。キオスクは故障を重ねて記録しない)
 pub fn record_failed() -> ApiError {
@@ -484,29 +488,51 @@ pub fn record_failed() -> ApiError {
     )
 }
 
-/// 記録の失敗をログと機器故障に残す (区切りを戻した後に呼ぶ)
+/// 記録が書けず閉じなかった段の応答 ([`record_failed`]) と、記録した機器故障のイベント
+/// ([`super::events::equipment_failure`])。口は応答を返し、イベントは応答の後に渡す
+#[derive(Debug)]
+pub struct RecordFailed {
+    pub error: ApiError,
+    pub event: Event,
+}
+
+/// 記録の失敗をログと機器故障に残す (区切りを戻した後に呼ぶ)。故障のイベントを返す
 async fn record_failure(
     tx: &TenantTx<'_>,
     s: &TenkoSession,
     stage: &str,
     log: &crate::LogSink,
-) -> Result<(), Error> {
+) -> Result<Event, Error> {
     log(&format!("measurements: tenko record failed: {stage}"));
-    tx.execute_typed(
-        INSERT_RECORD_FAILURE,
-        &[(&s.tenant_id, Type::UUID), (&s.id, Type::UUID)],
-    )
-    .await?;
-    Ok(())
+    let row = tx
+        .query_typed_one(
+            INSERT_RECORD_FAILURE,
+            &[(&s.tenant_id, Type::UUID), (&s.id, Type::UUID)],
+        )
+        .await?;
+    let failure = Failure {
+        id: row.get(0),
+        failure_type: row.get(1),
+        description: row.get(2),
+        device_name: row.get(3),
+        detected_at: row.get(4),
+    };
+    let name = employee_name(tx, s.tenant_id, s.employee_id).await?;
+    Ok(equipment_failure(
+        s.tenant_id,
+        Some((s, name)),
+        &failure,
+        failure.detected_at,
+    ))
 }
 
 /// 段を閉じる更新 (`update` が閉じた行を返す) と点呼の記録を 1 組で行う。**記録が書けなければ閉じない**:
-/// 更新ごと区切り [`SP_CLOSE`] まで戻し、機器故障を残して [`record_failed`] を返す (段は閉じる前のまま。押し直せる)
+/// 更新ごと区切り [`SP_CLOSE`] まで戻し、機器故障を残して [`record_failed`] と故障のイベントを返す (段は閉じる前のまま。押し直せる)
 pub async fn close_with_record<F>(
     tx: &TenantTx<'_>,
     update: F,
     log: &crate::LogSink,
-) -> Result<Result<TenkoSession, ApiError>, Error>
+) -> Result<Result<TenkoSession, Box<RecordFailed>>, Error>
 where
     F: Future<Output = Result<TenkoSession, Error>>,
 {
@@ -519,22 +545,26 @@ where
         }
         Err(stage) => {
             tx.execute_typed(SP_CLOSE.rollback, &[]).await?;
-            record_failure(tx, &s, &stage, log).await?;
-            Ok(Err(record_failed()))
+            let event = record_failure(tx, &s, &stage, log).await?;
+            Ok(Err(Box::new(RecordFailed {
+                error: record_failed(),
+                event,
+            })))
         }
     }
 }
 
 /// アルコール検知で閉じたときの記録 (測定の保存と段の更新は残す)。失敗は区切りだけ戻し、ログと機器故障に残す
+/// (故障のイベントを返す)
 pub async fn record_or_log(
     tx: &TenantTx<'_>,
     s: &TenkoSession,
     log: &crate::LogSink,
-) -> Result<(), Error> {
-    if let Err(stage) = in_savepoint(tx, &SP_RECORD, write_record(tx, s)).await {
-        record_failure(tx, s, &stage, log).await?;
+) -> Result<Option<Event>, Error> {
+    match in_savepoint(tx, &SP_RECORD, write_record(tx, s)).await {
+        Ok(()) => Ok(None),
+        Err(stage) => Ok(Some(record_failure(tx, s, &stage, log).await?)),
     }
-    Ok(())
 }
 
 #[cfg(test)]

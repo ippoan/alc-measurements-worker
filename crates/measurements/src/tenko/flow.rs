@@ -79,11 +79,12 @@ use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Error, Row};
 use uuid::Uuid;
 
+use super::events::{cancelled, on_close, safety_judgment_fail, Mail, TENKO_INTERRUPTED};
 use super::fire::{Event, PendingFire};
 use super::normal::{pending_event, REMOTE_TENKO_PENDING, TENKO_METHOD_IT, TENKO_METHOD_NORMAL};
 use super::phase::{phase, TenkoPhase};
 use super::record::{
-    close_with_record, employee_name, write_record, TenkoSession, MEASUREMENT_JOIN,
+    close_with_record, employee_name, write_record, RecordFailed, TenkoSession, MEASUREMENT_JOIN,
     RETURNING_SESSION, SESSION_COLUMNS,
 };
 use crate::bp::jst;
@@ -1406,6 +1407,8 @@ pub enum Flow {
     Status(StatusCode),
     /// 理由付きの失敗 (rust の `ApiError`。本文は `{"error","message"}` か `{"error"}`)
     Api(ApiError),
+    /// 記録が書けず段を閉じなかった (500 `record_failed`)。記録した機器故障のイベントは応答の後に渡す
+    Failed(Box<RecordFailed>),
 }
 
 impl TxOutput for Flow {}
@@ -1682,6 +1685,12 @@ where
         Ok(Flow::Child(s)) => Json(s).into_response(),
         Ok(Flow::Status(code)) => code.into_response(),
         Ok(Flow::Api(e)) => e.into_response(),
+        Ok(Flow::Failed(f)) => {
+            let RecordFailed { error, event } = *f;
+            let fire = PendingFire::new(&state, tenant_id, dev, vec![event]);
+            let (code, body) = error;
+            (code, fire.map(Extension), body).into_response()
+        }
         Err(e) => {
             let code = state.db_fail(stage, &e);
             if json_errors {
@@ -2243,15 +2252,24 @@ async fn medical_handler(
                     ],
                 )
                 .await?;
-                // 許容外の切り替えは運行管理者へ知らせる (測定台の血圧が無い切り替えは知らせない)
-                let event = if escalated_for_vitals(Some(&reason)) {
-                    Some(escalated_event(tx, &s, &reason, at).await?)
-                } else {
-                    None
-                };
+                // 許容外の切り替え (許容外の語で切り替わるのは企業設定 ② 自動で遠隔だけ) は運行管理者へ知らせる (測定台の血圧が
+                // 無い切り替えは知らせない)。安全判定の不合格も出すが、同じ出来事のメールは tenko_escalated が出すので mail: false
+                let mut events = Vec::new();
+                if escalated_for_vitals(Some(&reason)) {
+                    events.push(escalated_event(tx, &s, &reason, at).await?);
+                    let judgment = safety_judgment(&s, bl.as_ref(), at);
+                    let name = employee_name(tx, tenant_id, s.employee_id).await?;
+                    events.push(safety_judgment_fail(
+                        &s,
+                        name,
+                        &judgment.failed_items,
+                        at,
+                        Mail::Off,
+                    ));
+                }
                 // 体温なしで受けた点呼は、遠隔点呼として体温を測るところから
                 let s = back_to_medical_if_no_temperature(tx, s).await?;
-                Ok(Flow::Session(Box::new(s), event.into_iter().collect()))
+                Ok(Flow::Session(Box::new(s), events))
             })
         },
     )
@@ -2367,13 +2385,13 @@ async fn interrupt_by_judgment(
     ];
     let s = match close_with_record(tx, one(tx, sql::UPDATE_SAFETY_JUDGMENT, &args), log).await? {
         Ok(s) => s,
-        Err(e) => return Ok(Flow::Api(e)),
+        Err(e) => return Ok(Flow::Failed(e)),
     };
     let name = employee_name(tx, tenant_id, s.employee_id).await?;
     let mut data = json!({
         "session_id": s.id,
         "employee_id": s.employee_id,
-        "employee_name": name.unwrap_or_default(),
+        "employee_name": name.clone().unwrap_or_default(),
         "failed_items": judgment.failed_items,
         "responsible_manager_name": s.responsible_manager_name,
         "tenko_type": s.tenko_type,
@@ -2381,15 +2399,18 @@ async fn interrupt_by_judgment(
     if let Some(reason) = reason {
         data["reason"] = json!(reason);
     }
+    // 同じ出来事 (安全判定の不合格) のメールは不合格のイベントが出す。中断は mail: false (企業設定 ① 中断・③ 中止とも)
     let payload = json!({
-        "event": "tenko_interrupted",
+        "event": TENKO_INTERRUPTED,
         "timestamp": at,
         "tenant_id": tenant_id,
         "data": data,
+        "mail": false,
     });
+    let fail = safety_judgment_fail(&s, name, &judgment.failed_items, at, Mail::On);
     Ok(Flow::Session(
         Box::new(s),
-        vec![Event::new("tenko_interrupted", payload)],
+        vec![fail, Event::new(TENKO_INTERRUPTED, payload)],
     ))
 }
 
@@ -2554,6 +2575,7 @@ async fn instruction_handler(
     Extension(dev): Extension<DeviceDevSlot>,
     Path(id): Path<Uuid>,
 ) -> Response {
+    let at = now(&state);
     let log = state.log.clone();
     run(
         state,
@@ -2591,14 +2613,14 @@ async fn instruction_handler(
                     let event = remote_pending_event(tx, &cur.tenko_method, &s).await?;
                     return Ok(Flow::Session(Box::new(s), event.into_iter().collect()));
                 }
-                Ok(
-                    match close_with_record(tx, one(tx, sql::CONFIRM_INSTRUCTION, &args), &log)
-                        .await?
-                    {
-                        Ok(s) => Flow::Session(Box::new(s), Vec::new()),
-                        Err(e) => Flow::Api(e),
-                    },
-                )
+                let s = match close_with_record(tx, one(tx, sql::CONFIRM_INSTRUCTION, &args), &log)
+                    .await?
+                {
+                    Ok(s) => s,
+                    Err(e) => return Ok(Flow::Failed(e)),
+                };
+                let event = on_close(tx, &s, at, Mail::On).await?;
+                Ok(Flow::Session(Box::new(s), event.into_iter().collect()))
             })
         },
     )
@@ -2652,7 +2674,7 @@ async fn report_handler(
                 let s = if next == "completed" {
                     match close_with_record(tx, one(tx, sql::UPDATE_REPORT, &args), &log).await? {
                         Ok(s) => s,
-                        Err(e) => return Ok(Flow::Api(e)),
+                        Err(e) => return Ok(Flow::Failed(e)),
                     }
                 } else {
                     one(tx, sql::UPDATE_REPORT, &args).await?
@@ -2672,8 +2694,11 @@ async fn report_handler(
                 });
                 // 遠隔点呼を判定待ちにしたら、運行報告の後に着信も知らせる
                 let remote = remote_pending_event(tx, &cur.tenko_method, &s).await?;
+                // 完了したら tenko_completed も (運行報告の後)
+                let done = on_close(tx, &s, at, Mail::On).await?;
                 let events = std::iter::once(Event::new("report_submitted", payload))
                     .chain(remote)
+                    .chain(done)
                     .collect();
                 Ok(Flow::Session(Box::new(s), events))
             })
@@ -2689,6 +2714,7 @@ async fn cancel_handler(
     Path(id): Path<Uuid>,
     Json(body): Json<Cancel>,
 ) -> Response {
+    let at = now(&state);
     let log = state.log.clone();
     let alternative_measure = clean(body.alternative_measure.as_deref());
     run(
@@ -2721,21 +2747,22 @@ async fn cancel_handler(
                     (&id, Type::UUID),
                     (&tenant_id, Type::UUID),
                 ];
-                Ok(
-                    match close_with_record(tx, one(tx, sql::CANCEL, &args), &log).await? {
-                        Ok(s) => {
-                            if body.reason.as_deref() == Some(RESTART_CANCEL_REASON) {
-                                tx.execute_typed(
-                                    sql::RELEASE_SCHEDULE,
-                                    &[(&id, Type::UUID), (&tenant_id, Type::UUID)],
-                                )
-                                .await?;
-                            }
-                            Flow::Session(Box::new(s), Vec::new())
-                        }
-                        Err(e) => Flow::Api(e),
-                    },
-                )
+                let s = match close_with_record(tx, one(tx, sql::CANCEL, &args), &log).await? {
+                    Ok(s) => s,
+                    Err(e) => return Ok(Flow::Failed(e)),
+                };
+                // やり直し (直後に新しい点呼が始まる。異常ではない) の取消はメールしない (Webhook は渡す)
+                let restart = body.reason.as_deref() == Some(RESTART_CANCEL_REASON);
+                if restart {
+                    tx.execute_typed(
+                        sql::RELEASE_SCHEDULE,
+                        &[(&id, Type::UUID), (&tenant_id, Type::UUID)],
+                    )
+                    .await?;
+                }
+                let mail = if restart { Mail::Off } else { Mail::On };
+                let event = on_close(tx, &s, at, mail).await?;
+                Ok(Flow::Session(Box::new(s), event.into_iter().collect()))
             })
         },
     )
@@ -2919,7 +2946,7 @@ async fn daily_inspection_handler(
                         .await?
                     {
                         Ok(s) => s,
-                        Err(e) => return Ok(Flow::Api(e)),
+                        Err(e) => return Ok(Flow::Failed(e)),
                     };
                 let name = employee_name(tx, tenant_id, s.employee_id).await?;
                 let payload = json!({
@@ -2929,14 +2956,16 @@ async fn daily_inspection_handler(
                     "data": {
                         "session_id": s.id,
                         "employee_id": s.employee_id,
-                        "employee_name": name.unwrap_or_default(),
+                        "employee_name": name.clone().unwrap_or_default(),
                         "inspection": inspection,
                         "responsible_manager_name": s.responsible_manager_name,
                     }
                 });
+                // 中止の取消は同じ出来事 (日常点検 NG) のメールを inspection_ng が出すので mail: false
+                let cancel = cancelled(&s, name, at, Mail::Off);
                 Ok(Flow::Session(
                     Box::new(s),
-                    vec![Event::new("inspection_ng", payload)],
+                    vec![Event::new("inspection_ng", payload), cancel],
                 ))
             })
         },
@@ -3046,7 +3075,7 @@ async fn interrupt_handler(
                 ];
                 let s = match close_with_record(tx, one(tx, sql::INTERRUPT, &args), &log).await? {
                     Ok(s) => s,
-                    Err(e) => return Ok(Flow::Api(e)),
+                    Err(e) => return Ok(Flow::Failed(e)),
                 };
                 let name = employee_name(tx, tenant_id, s.employee_id).await?;
                 let payload = json!({
@@ -3248,7 +3277,7 @@ async fn close_interrupted_handler(
                         .await?
                     {
                         Ok(s) => Flow::Session(Box::new(s), Vec::new()),
-                        Err(e) => Flow::Api(e),
+                        Err(e) => Flow::Failed(e),
                     },
                 )
             })

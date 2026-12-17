@@ -173,7 +173,12 @@ async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
         }
         return;
     }
-    if let Some(summary) = measurements::deferred::sweep(&mut pg, &log_sink()).await {
+    // 確定で作った点呼のイベントは fetch と同じ Service Binding で渡す (見回りの中で await。応答が無いので wait_until は要らない)
+    let tenko = env
+        .service(ALC_TENKO_BINDING)
+        .ok()
+        .map(|f| Arc::new(ServiceBinding::new(f)) as measurements::service::SharedService);
+    if let Some(summary) = measurements::deferred::sweep(&mut pg, &log_sink(), tenko).await {
         console_log!("{}", summary.line());
     }
 }
