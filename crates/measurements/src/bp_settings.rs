@@ -7,10 +7,11 @@
 //! | `GET /api/bp-notify/settings` | `{employees:[{employee_id, name, code, role, lineworks_user_id, lineworks_name, email, notify_self, daily_report}]}`。削除済みでない全社員を社員コード順に、設定の行を LEFT JOIN (行が無ければ lineworks 系・email は null、notify_self / daily_report は true) |
 //! | `PUT /api/bp-notify/settings/{employee_id}` | 本文 (どれも省略可) `{lineworks_user_id, lineworks_name, email, notify_self, daily_report}` を upsert。省略 = そのまま・`null` = 空にする (真偽値の `null` は省略と同じ)。応答は更新後の 1 件 (GET の要素と同じ形)。他の社員が同じ lineworks_user_id → 409 `lineworks_user_taken`・社員が居ない (削除済みも) → 404 `employee_not_found`・email が不正 → 400 `invalid_email` |
 //! | `GET /api/bp-notify/lineworks-users` | `{users:[{user_id, name, email}]}`。alc-lineworks-worker のメンバー一覧。取れない → 502 (binding 無しは 503) `{error:"lineworks_unavailable", message}` |
+//! | `POST /api/bp-notify/lineworks-users` | 本文 `{phone}` (番号の一部。4 桁以上)。LINE WORKS の携帯の番号にその数字を含む人の `{user_ids:[…]}`。番号は URL に載せない (ログに残るため) ので POST。失敗は GET と同じ |
 //! | `GET /api/bp-notify/me` | `{employee: {id, name, role} \| null}`。ログイン中のユーザー (`X-User-ID`) の LINE WORKS の id (`users.lineworks_id`) に結び付いた、削除済みでない社員。LINE WORKS でログインした運行管理者を alc-app が見分けるのに使う。**この口だけ role を見ない** (呼び手が居なければ 401 `unauthorized`) |
 //! | `POST /api/bp-notify/link-by-name` | 本文 `{dry_run}` (省略で true) → `{dry_run, candidates, skipped, linked}`。LINE WORKS のメンバー全体と、まだ lineworks_user_id が無い社員を、空白 (半角・全角) を除いた氏名で比べる ([`plan`]) |
 //!
-//! **`me` 以外の 4 口は admin だけ** (`X-User-Role` が admin でなければ 403 `forbidden`。テナントは `X-Tenant-ID`)。
+//! **`me` 以外の 5 口は admin だけ** (`X-User-Role` が admin でなければ 403 `forbidden`。テナントは `X-Tenant-ID`)。
 //! ログは固定の語と DB の kind / status だけ (氏名・LINE WORKS の id・メールアドレスを出さない)。
 
 use std::collections::{HashMap, HashSet};
@@ -37,6 +38,9 @@ use crate::AppState;
 /// alc-lineworks-worker のメンバー一覧の口 (alc-notify-worker の `GET /api/notify/lineworks/users` と同じ呼び方。
 /// `X-Tenant-ID` を付けると tenant の既定の bot で引く)
 pub const LW_USERS_PATH: &str = "/api/internal/lineworks/users";
+
+/// 番号からメンバーを引く口
+pub const LW_BY_PHONE_PATH: &str = "/api/internal/lineworks/users/by-phone";
 
 /// 候補にしなかった理由 (`skipped[].reason`)
 pub const NO_LINEWORKS_USER: &str = "no_lineworks_user";
@@ -465,6 +469,55 @@ pub async fn lineworks_users(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct PhoneBody {
+    #[serde(default)]
+    phone: String,
+}
+
+#[derive(Deserialize)]
+struct Found {
+    found: Vec<String>,
+}
+
+/// `POST /api/bp-notify/lineworks-users`
+pub async fn search_lineworks_users(
+    State(state): State<AppState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    auth_user: Option<Extension<AuthUser>>,
+    body: Bytes,
+) -> Response {
+    if !is_admin(&auth_user) {
+        return forbidden();
+    }
+    let Some(body) = parse_body::<PhoneBody>(&body) else {
+        return invalid_body();
+    };
+    let Some(service) = state.lineworks.clone() else {
+        (state.log)("measurements: bp settings failed: lineworks (no binding)");
+        return unavailable(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let req = ServiceRequest {
+        path: LW_BY_PHONE_PATH.to_owned(),
+        headers: vec![("X-Tenant-ID", tenant_id.to_string())],
+        body: json!({ "search": body.phone }).to_string(),
+    };
+    let found = match service.post(req).await {
+        Err(Unreachable(label)) => Err(label.to_owned()),
+        Ok(r) if r.status != 200 => Err(format!("status {}", r.status)),
+        Ok(r) => serde_json::from_slice::<Found>(&r.body).map_err(|_| "body".to_owned()),
+    };
+    match found {
+        Ok(f) => Json(json!({ "user_ids": f.found })).into_response(),
+        Err(why) => {
+            (state.log)(&format!(
+                "measurements: bp settings failed: lineworks ({why})"
+            ));
+            unavailable(StatusCode::BAD_GATEWAY)
+        }
+    }
+}
+
 /// 氏名での結び付けの結果 (transaction の外へ持ち出す)
 struct Linked {
     candidates: Vec<Candidate>,
@@ -545,7 +598,10 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/bp-notify/settings", get(list_settings))
         .route("/bp-notify/settings/{employee_id}", put(put_setting))
-        .route("/bp-notify/lineworks-users", get(lineworks_users))
+        .route(
+            "/bp-notify/lineworks-users",
+            get(lineworks_users).post(search_lineworks_users),
+        )
         .route("/bp-notify/link-by-name", post(link_by_name))
         .route("/bp-notify/me", get(me))
 }
