@@ -7,8 +7,13 @@ mod support;
 
 use std::sync::Arc;
 
+use axum::body::Body;
+use axum::http::Request;
+use axum::routing::post;
+use axum::{Json, Router};
 use serde_json::{json, Value};
 use support::*;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 const SETTINGS: &str = "/api/bp-notify/settings";
@@ -544,6 +549,17 @@ async fn test_lineworks_users_failures_are_502_or_503_with_a_fixed_message() {
 
 // ---- POST /lineworks-users (番号から探す) ----
 
+/// by-phone の口 (alc-lineworks-worker) と同じく、本文を axum の `Json` で受ける相手へ送ったときの status
+async fn json_receiver(headers: &[(&'static str, String)], body: &str) -> u16 {
+    let router = Router::new().route("/", post(|Json(_): Json<Value>| async {}));
+    let mut req = Request::post("/");
+    for (name, value) in headers {
+        req = req.header(*name, value);
+    }
+    let req = req.body(Body::from(body.to_owned())).unwrap();
+    router.oneshot(req).await.unwrap().status().as_u16()
+}
+
 #[tokio::test]
 async fn test_search_lineworks_users_by_phone() {
     let tenant = tenant().await;
@@ -558,8 +574,18 @@ async fn test_search_lineworks_users_by_phone() {
     );
     let sent = service.requests();
     assert_eq!(sent[0].path, "/api/internal/lineworks/users/by-phone");
-    assert_eq!(sent[0].headers, [("X-Tenant-ID", tenant.to_string())]);
     assert_eq!(sent[0].body, r#"{"search":"0001"}"#);
+    // 受ける側は axum の `Json`: 送ったヘッダーのままなら通り、Content-Type が無ければ 415 で断る
+    assert_eq!(json_receiver(&sent[0].headers, &sent[0].body).await, 200);
+    let no_type = [("X-Tenant-ID", tenant.to_string())];
+    assert_eq!(json_receiver(&no_type, &sent[0].body).await, 415);
+    assert_eq!(
+        sent[0].headers,
+        [
+            ("X-Tenant-ID", tenant.to_string()),
+            ("Content-Type", "application/json".to_owned()),
+        ]
+    );
 
     let res = as_role(
         &app,

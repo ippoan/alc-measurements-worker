@@ -499,7 +499,11 @@ pub async fn search_lineworks_users(
     };
     let req = ServiceRequest {
         path: LW_BY_PHONE_PATH.to_owned(),
-        headers: vec![("X-Tenant-ID", tenant_id.to_string())],
+        // 受ける側は axum の `Json`。Content-Type が無いと 415 で断られる
+        headers: vec![
+            ("X-Tenant-ID", tenant_id.to_string()),
+            ("Content-Type", "application/json".to_owned()),
+        ],
         body: json!({ "search": body.phone }).to_string(),
     };
     let found = match service.post(req).await {
