@@ -542,6 +542,59 @@ async fn test_lineworks_users_failures_are_502_or_503_with_a_fixed_message() {
     );
 }
 
+// ---- POST /lineworks-users (番号から探す) ----
+
+#[tokio::test]
+async fn test_search_lineworks_users_by_phone() {
+    let tenant = tenant().await;
+    let service = MockService::with_body(200, false, br#"{"users":[],"found":["lw-1"]}"#);
+    let app = app_with(&service).await;
+    let body = json!({"phone": "0001"});
+
+    let res = send(&app, "POST", USERS, tenant, Some(body.clone())).await;
+    assert_eq!(
+        (res.status, res.json()),
+        (200, json!({"user_ids": ["lw-1"]}))
+    );
+    let sent = service.requests();
+    assert_eq!(sent[0].path, "/api/internal/lineworks/users/by-phone");
+    assert_eq!(sent[0].headers, [("X-Tenant-ID", tenant.to_string())]);
+    assert_eq!(sent[0].body, r#"{"search":"0001"}"#);
+
+    let res = as_role(
+        &app,
+        Some("viewer"),
+        "POST",
+        USERS,
+        tenant,
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(res.status, 403);
+    let res = send(&app, "POST", USERS, tenant, Some(json!([1]))).await;
+    assert_eq!(res.status, 400);
+    assert!(app.logs().is_empty());
+
+    for (service, log) in [
+        (MockService::with(500, false), "status 500"),
+        (MockService::with(200, true), "fetch"),
+        (MockService::with(200, false), "body"),
+    ] {
+        let app = app_with(&service).await;
+        let res = send(&app, "POST", USERS, tenant, Some(body.clone())).await;
+        assert_eq!(res.status, 502);
+        assert_eq!(
+            app.logs(),
+            [format!(
+                "measurements: bp settings failed: lineworks ({log})"
+            )]
+        );
+    }
+    let app = build_lineworks(rt_client().await, None);
+    let res = send(&app, "POST", USERS, tenant, Some(body)).await;
+    assert_eq!(res.status, 503);
+}
+
 // ---- POST /link-by-name ----
 
 /// 山田・鈴木・佐藤・田中の 4 人のテナント。山田・鈴木は結び付けられる、佐藤は LINE WORKS に居ない、田中は 2 人居る
