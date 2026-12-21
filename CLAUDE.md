@@ -59,6 +59,10 @@ DB テストは使い捨ての postgres:17 へ。URL が無ければ失敗 (skip
 - 点呼の一覧 `GET /api/tenko/sessions` に rust に無い絞り込み `device_id` (測定の端末)・`office_id` (`tenko_office_devices` でその営業所に
   所属する端末の測定。1 台が複数の営業所に所属できるので IN で見る) と、各要素に `device_id` (測定の端末、無ければ null) を足した
   (`tenko::flow::ListedSession`。1 件取得・各段の応答の `TenkoSession` には足さない。Refs ippoan/alc-app#793)。
+- rust に無い口 `GET /api/tenko/device-vehicles` (`tenko::vehicles`。Refs ippoan/alc-app#1191): 端末 (`X-Device-Id`) が所属する点呼の営業所
+  (`tenko_office_devices`) の車両の登録番号 `{"registration_numbers": [..]}` (btrim・重複なし・登録番号順。名乗りが無い・不正は DB に触れず空)。
+  車両の営業所の解決 (手で選んだ所属 → 無ければ車検証の使用の本拠・使用者の組、空白は無視) は `vehicles::sql::VEHICLE_OFFICES_CTE` の 1 か所で、
+  キオスクの候補 `vehicle-candidates` と共有する (`concat!` で組む)。
 
 ## アルコール検知メール (`alert.rs`・`src/mail.rs`)
 開発用の端末 (`X-Device-Dev: 1`) の検知は別のグループ「アルコール検知 (開発用)」(`ALERT_GROUP_DEV`。alc-notify-worker の `?dev=1` と同じ名前) にだけ送り、
@@ -186,6 +190,6 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
   判定前が IT点呼・遠隔点呼の判定 (判定待ちを閉じる・先に閉じた記録への判定の両方。OK も NG も) は `tenko_judged` (`data`: session_id・employee_id・employee_name・tenko_type・tenko_method・judgment・judged_by_name・judgment_method・reason・alternative_measure。`judgment::judged_event`)。
   点呼の出来事の 4 種 (`tenko_completed`・`tenko_cancelled`・`safety_judgment_fail`・`equipment_failure`。Refs ippoan/alc-app#1088) の本文は `tenko/events.rs` の 1 か所で組む。
   1 つの出来事から 2 つのイベントが出るときはメールを出さない方の本文の直下に `"mail": false` (`events::Mail::Off`) を入れ、メールを 1 通にする (Webhook は両方)。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 86・api_db 16・files_db 22・normal_tenko_db 30・alert_db 33・deferred_tenko_db 14・bp_db 14・report_db 17・bp_settings_db 22・upload_db 2・tenko_flow_db 62) はテストを足したら上げる。
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 86・api_db 16・files_db 22・normal_tenko_db 30・alert_db 33・deferred_tenko_db 14・bp_db 14・report_db 17・bp_settings_db 22・upload_db 2・tenko_flow_db 63) はテストを足したら上げる。
 - public repo: ホスト名・account ID・tenant UUID・Hyperdrive の設定の ID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-trouble-worker と同じ rev)。

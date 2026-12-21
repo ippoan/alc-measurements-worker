@@ -6181,6 +6181,72 @@ async fn vehicle_candidates_for_kiosk() {
     );
 }
 
+/// 端末の営業所の車両の登録番号 (`GET /tenko/device-vehicles`): 営業所は候補と同じ解決 (手で選んだ所属、無ければ
+/// 車検証の使用の本拠・使用者の組)。端末 (`X-Device-Id`) が所属する営業所の車両だけを、前後の空白を除き重複なく
+/// 登録番号順に返す。他の営業所・紐づかない車両・別のテナントの車両は出ない。端末の名乗りが無い・不正・所属なしは空
+#[tokio::test]
+async fn device_vehicles_by_device_office() {
+    let app = app().await;
+    let t = tenant().await;
+    // 手で選んだ所属の車両 (前後に空白) と、他の営業所の車両
+    let saga = office(t, "佐賀営業所", None, &[" 佐賀 100 か 2 "], &[]).await;
+    let nagasaki = office(t, "長崎営業所", None, &["長崎 100 さ 3"], &[]).await;
+    // 車検証の組で佐賀に紐づく車両 (同じ登録番号の車検証が 2 枚でも 1 件)。組が対応しない車両は出ない
+    carins_base(t, saga, "佐賀県", "一歩運輸").await;
+    car_inspection_base(t, "DV-1", "佐賀 100 あ 1", "佐賀県", "一歩運輸").await;
+    car_inspection_base(t, "DV-2", "佐賀 100 あ 1", "佐賀県", "一歩　運輸").await;
+    car_inspection_base(t, "DV-3", "福岡 100 た 4", "福岡県", "一歩運輸").await;
+    // 手で選んだ所属は車検証の組より優先する (組は佐賀でも所属は長崎)
+    car_inspection_base(t, "DV-4", "長崎 100 な 5", "佐賀県", "一歩運輸").await;
+    let db = admin().await;
+    db.execute(
+        "INSERT INTO alc_api.maintenance_vehicles (tenant_id, registration_number, office_id) VALUES ($1, '長崎 100 な 5', $2)",
+        &[&t, &nagasaki],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO alc_api.tenko_office_devices (tenant_id, device_id, office_id) VALUES ($1, 'kiosk-saga', $2), ($1, 'kiosk-both', $2), ($1, 'kiosk-both', $3)",
+        &[&t, &saga, &nagasaki],
+    )
+    .await
+    .unwrap();
+    // 別のテナントの同じ端末名・同じ組の車両は見えない
+    let other = tenant().await;
+    office(other, "他社の営業所", None, &["他社 100 あ 9"], &[]).await;
+    db.execute(
+        "INSERT INTO alc_api.tenko_office_devices (tenant_id, device_id, office_id) \
+             SELECT $1, 'kiosk-saga', id FROM alc_api.tenko_offices WHERE tenant_id = $1",
+        &[&other],
+    )
+    .await
+    .unwrap();
+
+    let get = |device: Option<&'static str>| {
+        let app = &app;
+        async move {
+            let headers: Vec<(&str, &str)> =
+                device.map(|d| ("X-Device-Id", d)).into_iter().collect();
+            let got = send_h(app, "GET", "/api/tenko/device-vehicles", t, &headers, None).await;
+            assert_eq!(got.status, 200);
+            got.json()
+        }
+    };
+    assert_eq!(
+        get(Some("kiosk-saga")).await,
+        json!({ "registration_numbers": ["佐賀 100 あ 1", "佐賀 100 か 2"] })
+    );
+    // 複数の営業所に所属する端末は全部の営業所の車両
+    assert_eq!(
+        get(Some("kiosk-both")).await,
+        json!({ "registration_numbers": ["佐賀 100 あ 1", "佐賀 100 か 2", "長崎 100 さ 3", "長崎 100 な 5"] })
+    );
+    // 端末なし・不正な名乗り・どの営業所にも所属しない端末は空
+    for device in [None, Some("bad id"), Some("kiosk-none")] {
+        assert_eq!(get(device).await, json!({ "registration_numbers": [] }));
+    }
+}
+
 /// 測定台で測った血圧を点呼に結ぶ (業務前 七・八・十)。本文に血圧が無ければ、血圧の有効時間 (既定は当日中 = 日本時間の
 /// 同じ日付。alc-migrations 222) 内の最新の血圧を点呼の測定に写し、基準値との差と安全判定に使う。体温の時刻は
 /// `medical_measured_at`、写した血圧の時刻は `bp_measured_at` に別々に入る。有効な血圧が無い自動点呼は遠隔点呼として続ける

@@ -8,7 +8,7 @@
 //! - [`alcohol`] — アルコールの段。測定の保存 (`PUT /measurements/{id}` の `tenko_session_id`) で、**測定の行の値から**進める
 //!   (アルコールの結果を本文で受ける段の口は無い)
 //! - [`judgment`] — 運行管理者の判定 (`POST /tenko/sessions/{id}/judgment`)。判定待ち (`judgment_pending`) を閉じて記録を書く
-//! - [`vehicles`] — キオスクの車両番号の候補 (`GET /tenko/sessions/{id}/vehicle-candidates`。テンキーで打った数字から)
+//! - [`vehicles`] — キオスクの車両番号の候補 (`GET /tenko/sessions/{id}/vehicle-candidates`。テンキーで打った数字から)と、端末の営業所の車両の登録番号 (`GET /tenko/device-vehicles`)
 //! - [`phase`] — 点呼の段階 (中断の 4 つの場合を含む 8 つ) を行から決める 1 つの関数と、一覧の絞り込みの同じ判定の SQL
 //! - [`events`] — 点呼の出来事の 4 種のイベント (完了・取消・安全判定の不合格・機器故障) の本文を組む 1 か所と `mail: false` の規則
 //! - [`fire`] — 点呼の節目の webhook を、応答の後に ippoan/alc-tenko-worker の内部の口へ渡す (送信はあちらの 1 か所)

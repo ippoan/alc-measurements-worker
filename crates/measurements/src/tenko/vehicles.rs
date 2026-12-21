@@ -11,11 +11,14 @@
 //! 通すのは車両番号の段 (`PUT …/vehicle`) と同じ (テナントのヘッダーがあればよい)。セッションが無ければ 404、
 //! `q` が 1〜8 桁の数字でなければ 400 `{"error": "invalid_query"}`。応答は
 //! `{"candidates": [{"vehicle_number", "carins_cert_no", "office_name", "company_name", "linked", "device_office"}]}`。
+//!
+//! 端末の営業所の車両 `GET /tenko/device-vehicles`: 端末 (`X-Device-Id`) が所属する営業所の車両の登録番号
+//! `{"registration_numbers": [..]}`。車両の営業所の解決は候補と同じ [`sql::VEHICLE_OFFICES_CTE`] (Refs ippoan/alc-app#1191)。
 
 use alc_core_wasm::{DeviceDevSlot, TenantId};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
@@ -31,8 +34,13 @@ use crate::AppState;
 pub const MAX_CANDIDATES: i64 = 20;
 
 pub mod sql {
-    /// 候補。$1 tenant_id / $2 打った数字 / $3 端末の ID (無ければ NULL) / $4 上限
-    pub const CANDIDATES: &str = "WITH ci AS ( \
+    /// 車両ごとの点呼の営業所の解決 (`WITH ci …, mv …, cand …`。$1 tenant_id だけを使う)。`cand` は
+    /// 車両 1 件ごとに `no` (登録番号)・`cert` (車検証の番号。車両マスタだけの車両は NULL)・`office_id`
+    /// (手で選んだ所属 → 無ければ車検証の使用の本拠・使用者の組。空白は無視。紐づかなければ NULL)。
+    /// [`CANDIDATES`] と [`DEVICE_VEHICLES`] が後ろに続けて使う (`concat!` で組むので macro)
+    macro_rules! vehicle_offices_cte {
+        () => {
+            "WITH ci AS ( \
              SELECT DISTINCT ON (c.\"CarId\") btrim(c.\"EntryNoCarNo\") AS no, c.\"ElectCertMgNo\" AS cert, \
                  btrim(c.\"UseheadqrterChar\") AS use_base, \
                  btrim(COALESCE(NULLIF(btrim(c.\"UsernameHighLevelChar\"), ''), c.\"UsernameLowLevelChar\")) AS user_name \
@@ -52,8 +60,17 @@ pub mod sql {
              FROM ci \
              UNION ALL \
              SELECT mv.no, NULL, mv.office_id FROM mv WHERE NOT EXISTS (SELECT 1 FROM ci \
-                 WHERE regexp_replace(ci.no, '[[:space:]　]', '', 'g') = regexp_replace(mv.no, '[[:space:]　]', '', 'g'))), \
-         digits AS ( \
+                 WHERE regexp_replace(ci.no, '[[:space:]　]', '', 'g') = regexp_replace(mv.no, '[[:space:]　]', '', 'g'))) "
+        };
+    }
+
+    /// 車両ごとの点呼の営業所の解決の文 (`vehicle_offices_cte!` の中身。候補と端末の営業所の車両が共有する)
+    pub const VEHICLE_OFFICES_CTE: &str = vehicle_offices_cte!();
+
+    /// 候補。$1 tenant_id / $2 打った数字 / $3 端末の ID (無ければ NULL) / $4 上限
+    pub const CANDIDATES: &str = concat!(
+        vehicle_offices_cte!(),
+        ", digits AS ( \
              SELECT cand.*, regexp_replace(regexp_replace(translate(cand.no, '０１２３４５６７８９', '0123456789'), \
                  '^.*[^0-9・．.\\-－[:space:]　]', ''), '[^0-9]', '', 'g') AS d \
              FROM cand) \
@@ -63,14 +80,63 @@ pub mod sql {
          FROM digits LEFT JOIN alc_api.tenko_offices o ON o.tenant_id = $1 AND o.id = digits.office_id \
          WHERE digits.d LIKE $2 || '%' \
          ORDER BY device_office DESC, digits.d = $2 DESC, digits.d, digits.no \
-         LIMIT $4";
+         LIMIT $4"
+    );
+
+    /// 端末の営業所の車両の登録番号。$1 tenant_id / $2 端末の ID
+    pub const DEVICE_VEHICLES: &str = concat!(
+        vehicle_offices_cte!(),
+        "SELECT DISTINCT btrim(cand.no) FROM cand \
+         WHERE cand.office_id IN (SELECT t.office_id FROM alc_api.tenko_office_devices t \
+             WHERE t.tenant_id = $1 AND t.device_id = $2) AND btrim(cand.no) <> '' \
+         ORDER BY 1"
+    );
 }
 
 pub fn router() -> Router<AppState> {
-    Router::new().route(
-        "/tenko/sessions/{id}/vehicle-candidates",
-        get(candidates_handler),
+    Router::new()
+        .route(
+            "/tenko/sessions/{id}/vehicle-candidates",
+            get(candidates_handler),
+        )
+        .route("/tenko/device-vehicles", get(device_vehicles_handler))
+}
+
+/// 端末 (`X-Device-Id`) が所属する点呼の営業所 (`tenko_office_devices`) の車両の登録番号
+/// (`{"registration_numbers": [..]}`。前後の空白なし・重複なし・登録番号順)。営業所は候補と同じ解決
+/// ([`sql::VEHICLE_OFFICES_CTE`])。端末の名乗りが無い (不正を含む) なら DB に触れず空
+async fn device_vehicles_handler(
+    State(state): State<AppState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    Extension(dev): Extension<DeviceDevSlot>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(device_id) = device_id_from(&headers, &state.log) else {
+        return Json(json!({ "registration_numbers": [] })).into_response();
+    };
+    run(
+        state,
+        tenant_id,
+        dev.get(),
+        "device vehicles",
+        false,
+        move |tx| {
+            Box::pin(async move {
+                let rows = tx
+                    .query_typed(
+                        sql::DEVICE_VEHICLES,
+                        &[(&tenant_id, Type::UUID), (&device_id, Type::TEXT)],
+                    )
+                    .await?;
+                let numbers: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
+                Ok(Flow::Api((
+                    StatusCode::OK,
+                    Json(json!({ "registration_numbers": numbers })),
+                )))
+            })
+        },
     )
+    .await
 }
 
 #[derive(Debug, Deserialize)]
