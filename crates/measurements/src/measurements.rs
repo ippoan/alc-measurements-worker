@@ -59,9 +59,15 @@ pub const VALID_TENKO_TYPES: [&str; 3] = ["normal", "pre_operation", "post_opera
 pub const VALID_TENKO_METHODS: [&str; 2] = ["通常点呼", "IT点呼"];
 
 /// 測定の保存 (PUT) で指定できる、運転者の本人確認の方法
-/// (`tenko_sessions_identity_method_check` と同じ 5 つ。Refs ippoan/alc-app#387)
-pub const VALID_IDENTITY_METHODS: [&str; 5] =
-    ["license", "ic_card", "remote_punch", "nfc_card", "manual"];
+/// (`tenko_sessions_identity_method_check` と同じ 6 つ。Refs ippoan/alc-app#387・#1237)
+pub const VALID_IDENTITY_METHODS: [&str; 6] = [
+    "license",
+    "ic_card",
+    "remote_punch",
+    "nfc_card",
+    "manual",
+    "phone",
+];
 
 /// 一覧の `per_page` の既定と上限、`page` の既定 (= 下限)
 pub const DEFAULT_PER_PAGE: i64 = 50;
