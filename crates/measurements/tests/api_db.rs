@@ -405,6 +405,19 @@ async fn test_update_measurement() {
         let res = put_measurement(&app, tenant, &m_id, &json!({ "result_type": result })).await;
         assert_eq!(res.status, 200, "result_type={result}");
     }
+    // 本人確認の方法は印 (record_as_tenko) が無ければ保存しないので、ここで見るのは入口の検証だけ
+    for identity in [
+        "license",
+        "ic_card",
+        "remote_punch",
+        "nfc_card",
+        "manual",
+        "phone",
+    ] {
+        let body = json!({ "identity_method": identity });
+        let res = put_measurement(&app, tenant, &m_id, &body).await;
+        assert_eq!(res.status, 200, "identity_method={identity}");
+    }
     let res = put_measurement(
         &app,
         tenant,
