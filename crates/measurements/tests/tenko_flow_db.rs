@@ -3401,6 +3401,314 @@ async fn session_status(id: Uuid) -> String {
         .get(0)
 }
 
+/// 遠隔点呼で始めた業務前の指示事項 (alc-migrations 300。Refs ippoan/alc-app#1317): 登録した文か既定文を開始で点呼へ写し、
+/// 判定で書く記録に残す。予定は消費しない。始まった後に登録を変えても変わらない。業務後・自動点呼・ほかのテナントには写さない
+#[tokio::test]
+async fn remote_pre_operation_records_registered_instruction() {
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "指示 太郎").await;
+    let judge = manager(t, "manager").await;
+    let register = |tenant: Uuid, text: Option<&'static str>| async move {
+        admin()
+            .await
+            .execute(
+                "INSERT INTO alc_api.tenko_settings (tenant_id, remote_instruction) VALUES ($1, $2) \
+                 ON CONFLICT (tenant_id) DO UPDATE SET remote_instruction = $2",
+                &[&tenant, &text],
+            )
+            .await
+            .unwrap();
+    };
+    let start = |body: Value| send(&app, "POST", "/api/tenko/sessions/start", t, Some(body));
+    let remote = |tenko_type: &str| json!({ "employee_id": emp, "tenko_type": tenko_type, "tenko_method": "遠隔点呼" });
+    let default = json!(measurements::tenko::flow::REMOTE_INSTRUCTION_DEFAULT);
+
+    // ほかのテナントの登録は見えない。設定の行が無い・文が空なら既定文
+    register(tenant().await, Some("よその会社の文")).await;
+    assert_eq!(
+        start(remote("pre_operation")).await.json()["instruction"],
+        default
+    );
+    register(t, Some("  ")).await;
+    assert_eq!(
+        start(remote("pre_operation")).await.json()["instruction"],
+        default
+    );
+
+    // 登録した文を写す。予定が在っても結ばない・消費しない・予定の文は使わない
+    let sch = schedule(t, emp, "pre_operation", Some("予定の指示")).await;
+    register(t, Some("雪道に注意")).await;
+    let s = start(remote("pre_operation")).await;
+    assert_eq!(s.status, 201);
+    let s = s.json();
+    assert_eq!(
+        (&s["instruction"], &s["tenko_method"], &s["schedule_id"]),
+        (&json!("雪道に注意"), &json!("遠隔点呼"), &Value::Null)
+    );
+    // 業務後は写さない
+    assert_eq!(
+        start(remote("post_operation")).await.json()["instruction"],
+        Value::Null
+    );
+
+    // 始まった後に登録を変えても、確認した文と記録の文は開始のときのまま
+    register(t, Some("別の文")).await;
+    let id: Uuid = s["id"].as_str().unwrap().parse().unwrap();
+    admin()
+        .await
+        .execute(
+            "UPDATE alc_api.tenko_sessions SET status = 'instruction_pending', vehicle_number = '帯広 100 か 37-28' WHERE id = $1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    let confirmed = send(
+        &app,
+        "PUT",
+        &format!("/api/tenko/sessions/{id}/instruction-confirm"),
+        t,
+        None,
+    )
+    .await;
+    assert_eq!(
+        (
+            confirmed.json()["status"].clone(),
+            confirmed.json()["instruction"].clone()
+        ),
+        (json!("judgment_pending"), json!("雪道に注意"))
+    );
+    let judged = send_h(
+        &app,
+        "POST",
+        &format!("/api/tenko/sessions/{id}/judgment"),
+        t,
+        &admin_headers(),
+        Some(json!({ "judgment": "ok", "judged_by_employee_id": judge })),
+    )
+    .await;
+    assert_eq!(judged.status, 200);
+    let recorded = |id: Uuid| async move {
+        let r = admin()
+            .await
+            .query_one(
+                "SELECT instruction, instruction_confirmed_at IS NOT NULL, tenko_method, record_data->>'instruction' \
+                 FROM alc_api.tenko_records WHERE session_id = $1",
+                &[&id],
+            )
+            .await
+            .unwrap();
+        (
+            r.get::<_, Option<String>>(0),
+            r.get::<_, bool>(1),
+            r.get::<_, String>(2),
+            r.get::<_, Option<String>>(3),
+        )
+    };
+    assert_eq!(
+        recorded(id).await,
+        (
+            Some("雪道に注意".into()),
+            true,
+            "遠隔点呼".into(),
+            Some("雪道に注意".into())
+        )
+    );
+    let consumed: bool = admin()
+        .await
+        .query_one(
+            "SELECT consumed FROM alc_api.tenko_schedules WHERE id = $1",
+            &[&sch],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(!consumed);
+
+    // 自動点呼には写さず、記録は今までどおり予定の文 (遠隔点呼へ切り替わっても同じ)
+    bp_history(t, emp, 10).await;
+    let auto = start(json!({ "employee_id": emp, "schedule_id": sch, "tenko_method": "自動点呼" }))
+        .await
+        .json();
+    assert_eq!(
+        (&auto["tenko_method"], &auto["instruction"]),
+        (&json!("自動点呼"), &Value::Null)
+    );
+    let aid: Uuid = auto["id"].as_str().unwrap().parse().unwrap();
+    admin()
+        .await
+        .execute(
+            "UPDATE alc_api.tenko_sessions SET status = 'judgment_pending', tenko_method = '遠隔点呼' WHERE id = $1",
+            &[&aid],
+        )
+        .await
+        .unwrap();
+    let judged = send_h(
+        &app,
+        "POST",
+        &format!("/api/tenko/sessions/{aid}/judgment"),
+        t,
+        &admin_headers(),
+        Some(json!({ "judgment": "ok", "judged_by_employee_id": judge })),
+    )
+    .await;
+    assert_eq!(judged.status, 200);
+    assert_eq!(
+        recorded(aid).await,
+        (Some("予定の指示".into()), false, "遠隔点呼".into(), None)
+    );
+}
+
+/// 乗務員ごとの指示事項 (alc-migrations 300): 共通の文の後ろに登録の順で足し、期間は日本時間の今日で見る。「1 回だけ」は
+/// 完了の記録で使い終わる (取り消し・開発用の端末では使い終わらない)。写した後に入れた「1 回だけ」は残る。子の点呼にも引き継ぐ
+#[tokio::test]
+async fn remote_instruction_adds_employee_entries() {
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "個別 太郎").await;
+    let judge = manager(t, "manager").await;
+    let add = |e: Uuid, text: &'static str, mode: &'static str, days: Option<(i32, i32)>| async move {
+        let (from, to) = days.unzip();
+        admin()
+            .await
+            .execute(
+                "INSERT INTO alc_api.tenko_employee_instructions (tenant_id, employee_id, instruction, mode, starts_on, ends_on) \
+                 VALUES ($1, $2, $3, $4, (NOW() AT TIME ZONE 'Asia/Tokyo')::date + $5::int, \
+                         (NOW() AT TIME ZONE 'Asia/Tokyo')::date + $6::int)",
+                &[&t, &e, &text, &mode, &from, &to],
+            )
+            .await
+            .unwrap();
+    };
+    let start = |h: &'static [(&'static str, &'static str)]| {
+        let app = &app;
+        async move {
+            let got = send_h(
+                app,
+                "POST",
+                "/api/tenko/sessions/start",
+                t,
+                h,
+                Some(json!({ "employee_id": emp, "tenko_type": "pre_operation", "tenko_method": "遠隔点呼" })),
+            )
+            .await;
+            assert_eq!(got.status, 201);
+            let s = got.json();
+            let id: Uuid = s["id"].as_str().unwrap().parse().unwrap();
+            (id, s["instruction"].as_str().unwrap().to_owned())
+        }
+    };
+    let status = |id: Uuid, status: &'static str| async move {
+        admin()
+            .await
+            .execute(
+                "UPDATE alc_api.tenko_sessions SET status = $2 WHERE id = $1",
+                &[&id, &status],
+            )
+            .await
+            .unwrap();
+    };
+    let judge_ok = |id: Uuid, h: Vec<(&'static str, &'static str)>| {
+        let app = &app;
+        async move {
+            status(id, "judgment_pending").await;
+            let got = send_h(
+                app,
+                "POST",
+                &format!("/api/tenko/sessions/{id}/judgment"),
+                t,
+                &h,
+                Some(json!({ "judgment": "ok", "judged_by_employee_id": judge })),
+            )
+            .await;
+            assert_eq!(got.status, 200);
+        }
+    };
+
+    // 個別だけなら既定文は足さない。期間の外 (昨日まで・明日から)・ほかの乗務員の文は出ない
+    add(emp, "一回だけ", "once", None).await;
+    add(emp, "期間の中", "period", Some((0, 0))).await;
+    add(emp, "昨日まで", "period", Some((-3, -1))).await;
+    add(emp, "明日から", "period", Some((1, 3))).await;
+    add(emp, "消すまで", "until_deleted", None).await;
+    add(employee(t, "別の 乗務員").await, "ほかの人", "once", None).await;
+    assert_eq!(start(&[]).await.1, "一回だけ\n期間の中\n消すまで");
+
+    // 共通の文が先
+    admin()
+        .await
+        .execute(
+            "INSERT INTO alc_api.tenko_settings (tenant_id, remote_instruction) VALUES ($1, '共通')",
+            &[&t],
+        )
+        .await
+        .unwrap();
+    let all = "共通\n一回だけ\n期間の中\n消すまで";
+    let (first, text) = start(&[]).await;
+    assert_eq!(text, all);
+
+    // 取り消した点呼・開発用の端末の点呼では使い終わらない
+    let got = send(
+        &app,
+        "POST",
+        &format!("/api/tenko/sessions/{first}/cancel"),
+        t,
+        Some(json!({ "reason": "取り消し" })),
+    )
+    .await;
+    assert_eq!(got.status, 200);
+    let dev: &'static [(&str, &str)] = &[("X-Device-Dev", "1")];
+    let (dev_id, text) = start(dev).await;
+    assert_eq!(text, all);
+    let dev_admin = admin_headers()
+        .into_iter()
+        .chain(dev.iter().copied())
+        .collect();
+    judge_ok(dev_id, dev_admin).await;
+
+    // 中断した点呼を再開した子にも、同じ文と「1 回だけ」の id を引き継ぐ。子の完了で使い終わる。写した後に足した「1 回だけ」は残る
+    let (parent, text) = start(&[]).await;
+    assert_eq!(text, all);
+    add(emp, "後から", "once", None).await;
+    admin()
+        .await
+        .execute(
+            "UPDATE alc_api.tenko_sessions SET status = 'interrupted', interrupted_at = NOW(), resumed_at = NOW(), \
+                 resume_reason = '確認済み', resumed_by_name = '運行 管理者' WHERE id = $1",
+            &[&parent],
+        )
+        .await
+        .unwrap();
+    let child = send(
+        &app,
+        "POST",
+        &format!("/api/tenko/sessions/{parent}/self-resume"),
+        t,
+        Some(json!({ "reason": "続きから再開", "identity": { "employee_id": emp, "method": "vein" } })),
+    )
+    .await;
+    assert_eq!(child.status, 200);
+    let child = child.json();
+    assert_eq!(child["instruction"], all);
+    let child_id: Uuid = child["id"].as_str().unwrap().parse().unwrap();
+    assert_ne!(child_id, parent);
+    judge_ok(child_id, admin_headers()).await;
+    let used: Vec<(String, Option<Uuid>)> = admin()
+        .await
+        .query(
+            "SELECT instruction, used_session_id FROM alc_api.tenko_employee_instructions \
+             WHERE tenant_id = $1 AND used_at IS NOT NULL",
+            &[&t],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    assert_eq!(used, [("一回だけ".to_owned(), Some(child_id))]);
+    assert_eq!(start(&[]).await.1, "共通\n期間の中\n消すまで\n後から");
+}
+
 /// 遠隔点呼は乗務員の側が終わると判定待ち。判定で閉じて記録を書き (判定が record_data と hash に入る)、記録の後は押し直せない
 #[tokio::test]
 async fn judgment_closes_pending_and_writes_record() {

@@ -135,6 +135,12 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
   アルコールの段の直前は、アルコール未測定で体温か血圧 (それぞれの時刻で) が過ぎていれば `medical_pending` へ戻す。
   測定台の「2 回まで」(`bp_limit::COUNT_TAIL`) も血圧の規則で数える (既定は当日中 = 1 日 2 回まで)。`resume` は
   `resumed_by_name` 必須 (運行管理者の鍵。ログインは省略時に名前、空ならメール — kit の復元は name を空で入れる)。`cancel`・`ng` 判定は `alternative_measure`。
+- **遠隔点呼で始めた業務前の指示事項** (alc-migrations 300、Refs ippoan/alc-app#1317): 遠隔点呼は予定を結ばないので、開始で点呼受付の登録
+  (書くのは alc-tenko-worker) を `tenko_sessions.instruction` へ写す (`tenko::flow::sql::REMOTE_INSTRUCTION`)。全員に共通の文 `tenko_settings.remote_instruction` →
+  乗務員ごとの文 `tenko_employee_instructions` の順に両方。どちらも無ければ既定文 `REMOTE_INSTRUCTION_DEFAULT` (alc-app の `remote-instruction.ts` と同じ文)。
+  記録はこの文を使い、後から登録を変えても始まった点呼は変わらない。「1 回だけ」の登録は写した id (`instruction_once_ids`。record_data に入れない) を持ち、
+  **完了の記録を書いたとき**に使い終わりにする (中断・取り消し・開発用の端末では使い終わりにしない)。予定のある点呼 (自動点呼・切り替わった遠隔点呼) は
+  列が NULL で、今までどおり予定の指示事項。子の点呼は親から写す。
 - 点呼の記録は内側の区切り (`SAVEPOINT`。名前は定数) で作る。**段を閉じる口 (指示の確認・運行報告・取り消し・安全判定の中断・
   日常点検 NG) は記録が書けなければ閉じない** (`record::close_with_record`: 更新ごと区切りまで戻し、機器故障
   `measurement_recording_failed` を残して 500 `record_failed`)。判定は記録が書けなければ判定ごと 500。例外はアルコール検知 (測定の保存の中):
@@ -190,6 +196,6 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
   判定前が IT点呼・遠隔点呼の判定 (判定待ちを閉じる・先に閉じた記録への判定の両方。OK も NG も) は `tenko_judged` (`data`: session_id・employee_id・employee_name・tenko_type・tenko_method・judgment・judged_by_name・judgment_method・reason・alternative_measure。`judgment::judged_event`)。
   点呼の出来事の 4 種 (`tenko_completed`・`tenko_cancelled`・`safety_judgment_fail`・`equipment_failure`。Refs ippoan/alc-app#1088) の本文は `tenko/events.rs` の 1 か所で組む。
   1 つの出来事から 2 つのイベントが出るときはメールを出さない方の本文の直下に `"mail": false` (`events::Mail::Off`) を入れ、メールを 1 通にする (Webhook は両方)。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 86・api_db 16・files_db 22・normal_tenko_db 30・alert_db 33・deferred_tenko_db 14・bp_db 14・report_db 17・bp_settings_db 22・upload_db 2・tenko_flow_db 63) はテストを足したら上げる。
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 86・api_db 16・files_db 22・normal_tenko_db 30・alert_db 33・deferred_tenko_db 14・bp_db 14・report_db 17・bp_settings_db 22・upload_db 2・tenko_flow_db 65) はテストを足したら上げる。
 - public repo: ホスト名・account ID・tenant UUID・Hyperdrive の設定の ID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-trouble-worker と同じ rev)。

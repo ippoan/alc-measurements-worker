@@ -109,6 +109,10 @@ pub struct TenkoSession {
     /// 車両番号の段で乗務員が入力欄に打った値 (trim。alc-migrations 267)。登録した [`Self::vehicle_number`] は候補の車番の
     /// ことがあるので、打った値を別に残す。`PUT …/vehicle` のたびに上書きする (打っていない登録では NULL)
     pub vehicle_number_typed: Option<String>,
+    /// 予定と結び付かない点呼 (遠隔点呼で始めた業務前) の指示事項 (alc-migrations 300。Refs ippoan/alc-app#1317)。開始のときに
+    /// 点呼受付で登録した文 (共通と乗務員ごとの両方) か既定文を写す (後から登録を変えても、運転者が見た文と記録の文は同じ)。予定のある点呼は NULL
+    /// (予定の指示事項を使う)
+    pub instruction: Option<String>,
 }
 
 impl TxOutput for TenkoSession {}
@@ -132,7 +136,7 @@ pub const SESSION_COLUMNS: &str = "s.id, s.tenant_id, s.employee_id, s.schedule_
      s.manager_judgment_method, s.identity_method, s.created_at, s.updated_at, s.vehicle_number, \
      s.vehicle_number_source, s.resumed_by_name, s.alternative_measure, s.resume_identity_method, \
      m.medical_skipped, s.interrupt_closed_at, s.interrupt_closed_by_user_id, s.interrupt_closed_by_name, \
-     s.interrupt_close_reason, s.vehicle_number_typed";
+     s.interrupt_close_reason, s.vehicle_number_typed, s.instruction";
 
 /// セッション `s` が指す測定 `m` (無ければ値の欄は全部 NULL)
 pub const MEASUREMENT_JOIN: &str =
@@ -214,6 +218,7 @@ impl TenkoSession {
             interrupt_closed_by_name: r.get(61),
             interrupt_close_reason: r.get(62),
             vehicle_number_typed: r.get(63),
+            instruction: r.get(64),
         }
     }
 }
@@ -247,6 +252,15 @@ pub mod sql {
     /// 予定の指示事項 (記録の `instruction`)。$1 schedule_id / $2 tenant_id
     pub const INSTRUCTION: &str =
         "SELECT instruction FROM tenko_schedules WHERE id = $1 AND tenant_id = $2";
+
+    /// 点呼に写した「1 回だけ」の指示事項の登録を使い終わりにする (alc-migrations 300)。完了の記録を書いたときだけ流す
+    /// (中断・取り消しで終わった点呼では使い終わりにせず、次の点呼にもう一度出す)。開発用の端末の点呼では使い終わりにしない。
+    /// $1 session_id / $2 tenant_id
+    pub const USE_ONCE_INSTRUCTIONS: &str = "UPDATE alc_api.tenko_employee_instructions i \
+             SET used_at = NOW(), used_session_id = s.id, updated_at = NOW() \
+         FROM alc_api.tenko_sessions s \
+         WHERE s.id = $1 AND s.tenant_id = $2 AND NOT s.is_dev \
+           AND i.tenant_id = s.tenant_id AND i.id = ANY(s.instruction_once_ids) AND i.used_at IS NULL";
 
     /// 点呼記録 (`tenko_records`) の INSERT (rust の repo/tenko_sessions.rs の `insert_record` と同じ 33 の値。
     /// rust の doc の「32 列」は tenko_method を足す前の数)
@@ -401,7 +415,8 @@ pub fn record_view(s: &TenkoSession) -> Option<TenkoSession> {
 }
 
 /// 閉じたセッションの点呼記録を 1 件書く (rust の `create_tenko_record` / `insert_record`)。
-/// 社員の名前は同じ transaction で引き (無ければ空)、指示事項は予定から引く (予定が無ければ NULL)。
+/// 社員の名前は同じ transaction で引き (無ければ空)、指示事項は予定から引く (予定が無ければ点呼に写した文。
+/// 遠隔点呼で始めた業務前だけが持つ)。
 /// 点呼方法はセッションの列のまま (遠隔点呼へ切り替えたセッションを自動点呼として記録しない)
 pub async fn write_record(tx: &TenantTx<'_>, s: &TenkoSession) -> Result<(), Error> {
     let view = record_view(s);
@@ -417,7 +432,7 @@ pub async fn write_record(tx: &TenantTx<'_>, s: &TenkoSession) -> Result<(), Err
             )
             .await?
             .and_then(|r| r.get(0)),
-        None => None,
+        None => s.instruction.clone(),
     };
     let (record_data, record_hash) = record_payload(s);
     let has_face_photo = s.alcohol_face_photo_url.is_some();
@@ -460,6 +475,13 @@ pub async fn write_record(tx: &TenantTx<'_>, s: &TenkoSession) -> Result<(), Err
         ],
     )
     .await?;
+    if s.status == "completed" && s.instruction.is_some() {
+        tx.execute_typed(
+            sql::USE_ONCE_INSTRUCTIONS,
+            &[(&s.id, Type::UUID), (&s.tenant_id, Type::UUID)],
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -634,14 +656,11 @@ pub(crate) mod tests {
 
     #[test]
     fn session_columns_match_the_struct() {
-        // 位置で読むので、列の数と欄の数が合っていること (from_row の最後の位置 63 + 1)
-        assert_eq!(SESSION_COLUMNS.split(',').count(), 64);
+        // 位置で読むので、列の数と欄の数が合っていること (from_row の最後の位置 64 + 1)
+        assert_eq!(SESSION_COLUMNS.split(',').count(), 65);
         let json = serde_json::to_value(sample_session()).unwrap();
-        assert_eq!(json.as_object().unwrap().len(), 64);
-        assert!(json
-            .as_object()
-            .unwrap()
-            .contains_key("vehicle_number_typed"));
+        assert_eq!(json.as_object().unwrap().len(), 65);
+        assert!(json.as_object().unwrap().contains_key("instruction"));
     }
 
     pub(crate) fn sample_session() -> TenkoSession {
@@ -713,6 +732,7 @@ pub(crate) mod tests {
             interrupt_closed_by_name: None,
             interrupt_close_reason: None,
             vehicle_number_typed: None,
+            instruction: None,
         }
     }
 

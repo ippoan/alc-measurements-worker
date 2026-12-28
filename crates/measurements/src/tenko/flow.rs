@@ -105,6 +105,11 @@ pub const JUDGMENT_PENDING: &str = "judgment_pending";
 pub const AUTO: &str = "自動点呼";
 pub const REMOTE: &str = "遠隔点呼";
 
+/// 遠隔点呼で始める業務前の点呼の指示事項の既定の文 (点呼受付に共通の文も乗務員ごとの文も無いとき。Refs ippoan/alc-app#1317)。
+/// alc-app の `web/app/utils/remote-instruction.ts` と同じ文にする (点呼受付が「未登録のときの文」として見せる)
+pub const REMOTE_INSTRUCTION_DEFAULT: &str =
+    "安全運転でお願いします。体調や車両に異常を感じたら、すぐに運行管理者へ連絡してください。";
+
 /// 有効な測定台の血圧が無い自動点呼を遠隔点呼へ切り替えた理由 (`remote_escalation_reason`)
 pub const STAND_BP_MISSING_REASON: &str = "測定台の血圧が無い (または有効時間を過ぎた)";
 
@@ -453,7 +458,7 @@ pub mod sql {
     );
 
     /// [`LIST`] の端末の列の位置 ([`SESSION_COLUMNS`] の直後)
-    pub const LIST_DEVICE_COL: usize = 64;
+    pub const LIST_DEVICE_COL: usize = 65;
 
     /// [`LIST`] の写した血圧の時刻の列の位置 (端末の直後)
     pub const LIST_BP_MEASURED_AT_COL: usize = LIST_DEVICE_COL + 1;
@@ -482,14 +487,15 @@ pub mod sql {
              measurement_id, vehicle_number, vehicle_number_source, vehicle_number_typed, carins_cert_no, carins_vehicle_id, \
              carins_expires_on, carins_matched_by, escalated_to_remote_at, remote_escalation_reason, \
              self_declaration, safety_judgment, daily_inspection, carrying_items_checked, \
-             resumed_at, resume_reason, resumed_by_user_id, resumed_by_name, resume_identity_method, parent_session_id) \
+             resumed_at, resume_reason, resumed_by_user_id, resumed_by_name, resume_identity_method, parent_session_id, \
+             instruction, instruction_once_ids) \
          SELECT p.tenant_id, p.employee_id, p.schedule_id, p.tenko_type, p.tenko_method, \
              $1, NOW(), $2, p.location, p.responsible_manager_name, NOW(), \
              $4, p.vehicle_number, p.vehicle_number_source, p.vehicle_number_typed, p.carins_cert_no, p.carins_vehicle_id, \
              p.carins_expires_on, p.carins_matched_by, p.escalated_to_remote_at, p.remote_escalation_reason, \
              CASE WHEN $5 THEN p.self_declaration END, CASE WHEN $5 THEN p.safety_judgment END, \
              CASE WHEN $6 THEN p.daily_inspection END, CASE WHEN $7 THEN p.carrying_items_checked END, \
-             p.resumed_at, p.resume_reason, p.resumed_by_user_id, p.resumed_by_name, $3, p.id \
+             p.resumed_at, p.resume_reason, p.resumed_by_user_id, p.resumed_by_name, $3, p.id, p.instruction, p.instruction_once_ids \
          FROM alc_api.tenko_sessions p WHERE p.id = $8 AND p.tenant_id = $9",
         RETURNING_SESSION
     );
@@ -569,20 +575,33 @@ pub mod sql {
         "INSERT INTO alc_api.measurements (tenant_id, employee_id, status, device_id) \
          VALUES ($1, $2, 'started', $3) RETURNING id";
 
+    /// 遠隔点呼で始める業務前の指示事項 (点呼受付の登録。alc-migrations 300) と、そのうち「1 回だけ」の登録の id。
+    /// 全員に共通の文 → 乗務員ごとの文 (登録の順) を改行でつなぐ。どちらも無ければ NULL。「期間」は日本時間の今日で見る
+    /// (両端を含む)。$1 tenant_id / $2 employee_id
+    pub const REMOTE_INSTRUCTION: &str = "SELECT NULLIF(concat_ws(E'\n', \
+             (SELECT NULLIF(btrim(t.remote_instruction), '') FROM alc_api.tenko_settings t WHERE t.tenant_id = $1), \
+             string_agg(i.instruction, E'\n' ORDER BY i.created_at, i.id)), ''), \
+             array_agg(i.id) FILTER (WHERE i.mode = 'once') \
+         FROM alc_api.tenko_employee_instructions i \
+         WHERE i.tenant_id = $1 AND i.employee_id = $2 AND i.used_at IS NULL \
+           AND (i.mode <> 'period' OR (NOW() AT TIME ZONE 'Asia/Tokyo')::date BETWEEN i.starts_on AND i.ends_on)";
+
     /// $1 tenant_id / $2 employee_id / $3 schedule_id / $4 tenko_type / $5 tenko_method / $6 status /
     /// $7 identity_face_photo_url / $8 location / $9 responsible_manager_name / $10 measurement_id /
-    /// $11 vehicle_number (予定の値) / $12 vehicle_number_source / $13 device_id (`X-Device-Id`)。
+    /// $11 vehicle_number (予定の値) / $12 vehicle_number_source / $13 device_id (`X-Device-Id`) /
+    /// $14 指示事項 (遠隔点呼の業務前だけ。[`REMOTE_INSTRUCTION`])・$15 そこに写した「1 回だけ」の登録の id。
     /// 点呼を受けた場所 (location): 端末が送ってきた値 (GPS など。空白だけは無いとみなす) を優先し、無ければ端末が
     /// 所属する営業所の「名称 (所在地)」([`super::super::record::sql::device_office_location`])。所属が無ければ NULL
     pub const CREATE: &str = concatcp!(
         "WITH s AS (INSERT INTO alc_api.tenko_sessions (tenant_id, employee_id, schedule_id, tenko_type, tenko_method, status, \
              identity_verified_at, identity_face_photo_url, location, responsible_manager_name, started_at, \
-             measurement_id, vehicle_number, vehicle_number_source) \
+             measurement_id, vehicle_number, vehicle_number_source, instruction, instruction_once_ids) \
          VALUES ($1, $2, $3, $4, $5, $6, NOW(), $7, \
              CASE WHEN btrim($8) <> '' THEN $8 ELSE ",
         super::super::record::sql::device_office_location!("$1", "$13"),
         " END, \
-             $9, NOW(), $10, $11, $12)",
+             $9, NOW(), $10, $11, $12, \
+             $14, $15)",
         RETURNING_SESSION
     );
 
@@ -1459,6 +1478,26 @@ async fn instruction(
         .and_then(|r| r.get(0)))
 }
 
+/// 遠隔点呼で始める業務前の指示事項と、写した「1 回だけ」の登録の id ([`sql::REMOTE_INSTRUCTION`])。
+/// 登録が 1 つも無ければ既定の文 ([`REMOTE_INSTRUCTION_DEFAULT`])
+async fn remote_instruction(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+) -> Result<(Option<String>, Option<Vec<Uuid>>), Error> {
+    let row = tx
+        .query_typed_one(
+            sql::REMOTE_INSTRUCTION,
+            &[(&tenant_id, Type::UUID), (&employee_id, Type::UUID)],
+        )
+        .await?;
+    let text: Option<String> = row.get(0);
+    Ok((
+        Some(text.unwrap_or_else(|| REMOTE_INSTRUCTION_DEFAULT.to_owned())),
+        row.get(1),
+    ))
+}
+
 /// 社員の測定の有効時間。基準値の行が無ければ体温は [`DEFAULT_VALIDITY_MINUTES`]・血圧は当日中
 pub async fn validity(
     tx: &TenantTx<'_>,
@@ -1986,6 +2025,12 @@ async fn start_handler(
                 } else {
                     "identity_verified"
                 };
+                // 遠隔点呼は予定を結ばないので、業務前の指示事項はここで点呼へ写す (業務後は記録事項に無い)
+                let (instruction, once_ids) = if method == REMOTE && tenko_type == "pre_operation" {
+                    remote_instruction(tx, tenant_id, body.employee_id).await?
+                } else {
+                    (None, None)
+                };
                 // 点呼の値 (体温・血圧・アルコール) の置き場の測定を先に作り、セッションから指す。キオスクはこの id で
                 // アルコールを保存し、端末の生の記録にも載せる
                 let measurement_id: Uuid = tx
@@ -2016,6 +2061,8 @@ async fn start_handler(
                         (&vehicle, Type::TEXT),
                         (&vehicle_source, Type::TEXT),
                         (&device_id, Type::TEXT),
+                        (&instruction, Type::TEXT),
+                        (&once_ids, Type::UUID_ARRAY),
                     ],
                 )
                 .await?;
