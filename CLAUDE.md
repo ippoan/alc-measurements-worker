@@ -163,11 +163,11 @@ native のテストは `tests/support` の `call_raw` が同じく取り出し�
   **点呼の段階 `phase`** (`tenko/phase.rs` の `phase` 1 つで決める。Refs yhonda-ohishi-alc/alc-app#676): `in_progress`・`judgment_pending`・`completed`・`cancelled` と、
   `interrupted` の行の 4 つ = `interrupt_closed` (D。`interrupt_closed_at` あり、最優先)・`continued` (C。子の点呼がある)・`resumed_waiting` (B。`manager_resumed`)・`interrupted` (A。それ以外)。
   一覧の要素と 1 件取得に `phase` を足し (`TenkoSession` には足さない)、一覧は `?phase=` (カンマ区切り。知らない名前は 400) で絞る (SQL は `phase::sql::PHASE`。DB テストが関数と一致を見る)。
-  `cancel` は中断 (A〜D) を 409 `session_interrupted` (完了・取消済みは 400。IT点呼の判定待ちは、運行管理者 (管理者ログインか運行管理者の鍵。`resume` と同じ見方) なら取り消せ、乗務員の鍵は 400。遠隔点呼の判定待ちは乗務員も取り消せる。切り替えた対面点呼の判定待ちは運行管理者でも 400。Refs ippoan/alc-app#1340)、`escalate-remote` は中断中 (A) だけ受け B〜D は 409 `session_interrupted`。
+  `cancel` は中断 (A〜D) を 409 `session_interrupted` (完了・取消済みは 400。IT点呼・切り替えた対面点呼の判定待ちは、運行管理者 (管理者ログインか運行管理者の鍵。`resume` と同じ見方) なら取り消せ、乗務員の鍵は 400。遠隔点呼の判定待ちは乗務員も取り消せる。Refs ippoan/alc-app#1340)、`escalate-remote` は中断中 (A) だけ受け B〜D は 409 `session_interrupted`。
   `sql::CANCEL`・`REOPEN_FOR_REMOTE` の WHERE にも同じ条件 (二重の守り。移行の 0 行は 409)。`cancelled` の行は `interrupt_closed_at` があっても `cancelled`。
 - **中止と取消**: どちらも `cancelled`。`cancel_reason` が「アルコール検知」「日常点検異常」なら中止、ほか (NULL・空文字も) は取消
   (`record::is_withdrawn`・SQL は `record::WITHDRAWN`。alc-app の `isTenkoAborted`・alc-tenko-worker の `ABORT_CANCEL_REASONS` と同じ 2 語)。
-  一覧の `judgment_pending=true` は取消を外し、中止は残す。取り消した IT点呼 への判定は 400 (中止・取り消した遠隔点呼への後からの判定は受ける)。
+  一覧の `judgment_pending=true` は取消を外し、中止は残す。取り消した IT点呼・切り替えた対面点呼への判定は 400 (中止・取り消した遠隔点呼への後からの判定は受ける)。
 - アルコールの段は測定の保存 (`PUT /measurements/{id}` の `tenko_session_id`) で**測定の行の値から**進める。アルコールの結果を本文で受ける
   段の口 (`PUT …/alcohol`) は消した (足し直さない)。
 - 遠隔点呼 (最後の段) と IT点呼 (測定の保存・確定の口) は、完了する結果でも `judgment_pending` (alc-migrations 195) で作り、記録は判定で書く。
