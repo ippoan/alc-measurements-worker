@@ -2782,16 +2782,17 @@ async fn cancel_handler(
                 };
                 // 判定待ちは乗務員の側が終わっている (閉じるのは運行管理者の判定)。ただし遠隔点呼の判定待ちは
                 // 運行管理者を通話で呼んでいる間なので、出ないときに乗務員がやめられる (2026-11-01 ユーザー決定)。
-                // ほか (IT点呼 など) の判定待ちを取り消せるのは運行管理者だけ (通話に出られなかった点呼など。
-                // 2026-12-31 ユーザー決定。Refs ippoan/alc-app#1340)
+                // IT点呼 の判定待ちを取り消せるのは運行管理者だけ (通話に出られなかった点呼など。
+                // 2026-12-31 ユーザー決定。Refs ippoan/alc-app#1340)。ほか (切り替えた対面点呼) は誰も取り消せない
                 let closed = matches!(cur.status.as_str(), "completed" | "cancelled");
-                let judging =
-                    cur.status == JUDGMENT_PENDING && cur.tenko_method != REMOTE && !manager;
+                let judging = cur.status == JUDGMENT_PENDING
+                    && cur.tenko_method != REMOTE
+                    && !(manager && cur.tenko_method == TENKO_METHOD_IT);
                 if closed || judging {
                     return Ok(StatusCode::BAD_REQUEST.into());
                 }
                 // 中断の点呼 (中断中・再開済み・子で続けた親・中断で終了) は取り消さない (中断の記録を上書きしない。
-                // 終えるのは close-interrupted。ユーザー決定 2026-12-16。Refs alc-app#676)。受けるのは進行中と判定待ち
+                // 終えるのは close-interrupted。ユーザー決定 2026-12-16。Refs alc-app#676)。受けるのは進行中と、遠隔点呼・IT点呼の判定待ち
                 if phase(&cur, false).is_interrupt() {
                     return Ok(session_interrupted());
                 }

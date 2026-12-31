@@ -44,7 +44,7 @@ POST は点呼方法・本人確認の方法を受けない (通常点呼・記�
 | `/api/tenko/sessions/{id}` | GET | 1 件 |
 | `/api/tenko/sessions/start` | POST | 開始 (201。方法は本文 `tenko_method` で明示し、予定の有無から推し量らない: `自動点呼` は予定必須 (無ければ 409 `schedule_required`)、`遠隔点呼` は予定を結ばない (来たら 400 `schedule_not_allowed_for_remote`)、方法なしは予定ありで自動点呼・予定なしは 409) |
 | `/api/tenko/sessions/{id}/{medical,self-declaration,daily-inspection,carrying-items,instruction-confirm,report,escalate-remote}` | PUT | 段 |
-| `/api/tenko/sessions/{id}/{cancel,interrupt,resume,self-resume}` | POST | 取消・中断・再開 (管理者)・自己再開。IT点呼 の判定待ちを取り消せるのは運行管理者だけ (乗務員の鍵は 400) |
+| `/api/tenko/sessions/{id}/{cancel,interrupt,resume,self-resume}` | POST | 取消・中断・再開 (管理者)・自己再開。IT点呼 の判定待ちを取り消せるのは運行管理者だけ (乗務員の鍵は 400)。切り替えた対面点呼の判定待ちは誰も取り消せない (400) |
 | `/api/tenko/sessions/{id}/judgment` | POST | 運行管理者の判定 |
 | `/api/tenko/sessions/{id}/in-person-scope` | GET | 切り替えた対面点呼で、運行管理者 (`judge`) の所属と車両の営業所 (手で選んだ所属、無ければ車検証の使用の本拠・使用者の対応) を照合した対面の範囲 (`same_office` / `other_office` / `unknown`) と車両の所属の出どころ (`vehicle_source`) |
 | `/api/tenko/sessions/{id}/vehicle-candidates` | GET | キオスクの車両番号の候補 (`q` = テンキーで打った数字)。営業所への紐づけ (`linked`) と、端末 (`X-Device-Id`) の営業所の車両か (`device_office`) を付ける |

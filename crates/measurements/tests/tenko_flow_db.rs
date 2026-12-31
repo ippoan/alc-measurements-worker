@@ -4445,7 +4445,7 @@ async fn remote_judgment_pending_can_be_cancelled_by_driver() {
 /// IT点呼 の判定待ちは運行管理者 (席の鍵か管理者ログイン) なら取り消せる: 記録 1 件・取消のイベント 1 回 (メールあり)。
 /// 理由は空文字・NULL でも取消。取り消した点呼は判定待ちの一覧から消え、後から判定できない (400)。別テナントは 404。
 /// 取り消した遠隔点呼も一覧から消える。中止 (アルコール検知・日常点検異常) は一覧に残り、後から判定できる
-/// (Refs ippoan/alc-app#1340)
+/// 予定から切り替わった対面点呼 (通常点呼) の判定待ちは運行管理者でも取り消せない (400)。(Refs ippoan/alc-app#1340)
 #[tokio::test]
 async fn it_judgment_pending_can_be_cancelled_by_manager() {
     let app = app().await;
@@ -4555,6 +4555,26 @@ async fn it_judgment_pending_can_be_cancelled_by_manager() {
     // 絞らない一覧には取消も出る
     let all = send(&app, "GET", "/api/tenko/sessions", t, None).await;
     assert_eq!(all.json()["total"], 8);
+
+    // 予定から切り替わった対面点呼の判定待ちは、席の鍵でも管理者ログインでも取り消せない
+    let sch = schedule(t, emp, "pre_operation", Some("安全運転")).await;
+    let in_person = sess(
+        t,
+        emp,
+        "pre_operation",
+        "通常点呼",
+        "judgment_pending",
+        &[("schedule_id", &format!("'{sch}'"))],
+    )
+    .await;
+    for h in [&seat[..], &admin_h[..]] {
+        let body = Some(json!({ "reason": "通話に出なかった" }));
+        let got = send_h(&app, "POST", &u(in_person, "cancel"), t, h, body).await;
+        assert_eq!(got.status, 400);
+        assert_eq!(session_status(in_person).await, "judgment_pending");
+    }
+    assert!(records(in_person).await.is_empty());
+    assert!(events(&app).is_empty());
 
     // 中止への後からの判定は今までどおり
     let got = send_h(&app, "POST", &u(detected, "judgment"), t, &seat, verdict()).await;
