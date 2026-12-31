@@ -349,6 +349,30 @@ pub fn detected_result(result: Option<&str>, value: Option<f64>) -> Option<&'sta
     }
 }
 
+/// 中止の理由: アルコール検知
+pub const ALCOHOL_ABORT_REASON: &str = "アルコール検知";
+/// 中止の理由: 日常点検の NG
+pub const INSPECTION_ABORT_REASON: &str = "日常点検異常";
+
+/// セッションの別名 `s` が**取消**か (SQL)。`cancelled` のうち理由が中止の 2 語 (alc-app の `isTenkoAborted` と同じ) でないもの。
+/// 理由は NULL・空文字のことがあり、それも取消。[`is_withdrawn`] と同じ規則
+pub const WITHDRAWN: &str = const_format::concatcp!(
+    "(s.status = 'cancelled' AND COALESCE(s.cancel_reason, '') NOT IN ('",
+    ALCOHOL_ABORT_REASON,
+    "', '",
+    INSPECTION_ABORT_REASON,
+    "'))"
+);
+
+/// 取消した点呼か。中止 (検知・日常点検の NG) は同じ `cancelled` でも取消ではない (後から運行管理者が判定する)
+pub fn is_withdrawn(s: &TenkoSession) -> bool {
+    s.status == "cancelled"
+        && !matches!(
+            s.cancel_reason.as_deref(),
+            Some(ALCOHOL_ABORT_REASON | INSPECTION_ABORT_REASON)
+        )
+}
+
 /// アルコール測定の結果と値から「点呼をどう閉じるか」を決める (rust の `status_for_result` に値の判定を足した。全部の点呼で 1 本)。
 ///
 /// * `fail` / `over` → 中止 (`cancelled`) + 中止理由「アルコール検知」
@@ -363,7 +387,7 @@ pub fn status_for_result(
     result: Option<&str>,
     value: Option<f64>,
 ) -> Option<(&'static str, Option<&'static str>)> {
-    const DETECTED: (&str, Option<&str>) = ("cancelled", Some("アルコール検知"));
+    const DETECTED: (&str, Option<&str>) = ("cancelled", Some(ALCOHOL_ABORT_REASON));
     match result {
         Some("fail") | Some("over") => Some(DETECTED),
         Some("pass") | Some("normal") if alcohol_detected(value) => Some(DETECTED),
