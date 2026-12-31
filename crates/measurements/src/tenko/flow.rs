@@ -84,8 +84,8 @@ use super::fire::{Event, PendingFire};
 use super::normal::{pending_event, REMOTE_TENKO_PENDING, TENKO_METHOD_IT, TENKO_METHOD_NORMAL};
 use super::phase::{phase, TenkoPhase};
 use super::record::{
-    close_with_record, employee_name, write_record, RecordFailed, TenkoSession, MEASUREMENT_JOIN,
-    RETURNING_SESSION, SESSION_COLUMNS,
+    close_with_record, employee_name, write_record, RecordFailed, TenkoSession,
+    INSPECTION_ABORT_REASON, MEASUREMENT_JOIN, RETURNING_SESSION, SESSION_COLUMNS, WITHDRAWN,
 };
 use crate::bp::jst;
 use crate::carins::{lookup_expiry, CarinsLookup};
@@ -416,7 +416,7 @@ pub mod sql {
     pub const GET_FOR_UPDATE: &str = concatcp!(GET, " FOR UPDATE OF s");
 
     /// 一覧の絞り込み。$1 tenant_id / $2 employee_id / $3 status / $4 tenko_type / $5 tenko_method /
-    /// $6 judgment_pending (true のときだけ未判定に絞る) / $7 date_from / $8 date_to / $9 device_id /
+    /// $6 judgment_pending (true のときだけ未判定に絞る。取消 ([`WITHDRAWN`]) は判定が付かないので外し、中止は残す) / $7 date_from / $8 date_to / $9 device_id /
     /// $10 office_id (その営業所に所属する端末の測定。1 台が複数の営業所に所属できるので IN で見る) /
     /// $11 段階の名前の配列 (NULL なら絞らない。[`super::super::phase::sql::PHASE`])。
     /// セッションの別名は `s`、測定は [`MEASUREMENT_JOIN`] の `m`
@@ -426,7 +426,9 @@ pub mod sql {
          AND ($3::text IS NULL OR s.status = $3) \
          AND ($4::text IS NULL OR s.tenko_type = $4) \
          AND ($5::text IS NULL OR s.tenko_method = $5) \
-         AND ($6::bool IS NOT TRUE OR s.manager_judgment IS NULL) \
+         AND ($6::bool IS NOT TRUE OR (s.manager_judgment IS NULL AND NOT ",
+        WITHDRAWN,
+        ")) \
          AND ($7::timestamptz IS NULL OR s.started_at >= $7) \
          AND ($8::timestamptz IS NULL OR s.started_at <= $8) \
          AND ($9::text IS NULL OR m.device_id = $9) \
@@ -2758,9 +2760,12 @@ async fn cancel_handler(
     State(state): State<AppState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
     Extension(dev): Extension<DeviceDevSlot>,
+    user: Option<Extension<AuthUser>>,
     Path(id): Path<Uuid>,
     Json(body): Json<Cancel>,
 ) -> Response {
+    // 運行管理者 (管理者ログインか運行管理者の鍵。`resume` と同じ見方)。キオスクの鍵は当たらない
+    let manager = user.is_some() || dev.is_tenko_manager();
     let at = now(&state);
     let log = state.log.clone();
     let alternative_measure = clean(body.alternative_measure.as_deref());
@@ -2777,14 +2782,16 @@ async fn cancel_handler(
                 };
                 // 判定待ちは乗務員の側が終わっている (閉じるのは運行管理者の判定)。ただし遠隔点呼の判定待ちは
                 // 運行管理者を通話で呼んでいる間なので、出ないときに乗務員がやめられる (2026-11-01 ユーザー決定)。
-                // IT点呼 の判定待ちは今までどおり取り消せない
+                // ほか (IT点呼 など) の判定待ちを取り消せるのは運行管理者だけ (通話に出られなかった点呼など。
+                // 2026-12-31 ユーザー決定。Refs ippoan/alc-app#1340)
                 let closed = matches!(cur.status.as_str(), "completed" | "cancelled");
-                let judging = cur.status == JUDGMENT_PENDING && cur.tenko_method != REMOTE;
+                let judging =
+                    cur.status == JUDGMENT_PENDING && cur.tenko_method != REMOTE && !manager;
                 if closed || judging {
                     return Ok(StatusCode::BAD_REQUEST.into());
                 }
                 // 中断の点呼 (中断中・再開済み・子で続けた親・中断で終了) は取り消さない (中断の記録を上書きしない。
-                // 終えるのは close-interrupted。ユーザー決定 2026-12-16。Refs alc-app#676)。受けるのは進行中と遠隔点呼の判定待ち
+                // 終えるのは close-interrupted。ユーザー決定 2026-12-16。Refs alc-app#676)。受けるのは進行中と判定待ち
                 if phase(&cur, false).is_interrupt() {
                     return Ok(session_interrupted());
                 }
@@ -2968,7 +2975,7 @@ async fn daily_inspection_handler(
                         "identity_verified"
                     }
                 };
-                let cancel_reason = has_ng.then(|| "日常点検異常".to_owned());
+                let cancel_reason = has_ng.then(|| INSPECTION_ABORT_REASON.to_owned());
                 let completed_at = has_ng.then_some(at);
                 let args: [Arg<'_>; 6] = [
                     (&next, Type::TEXT),

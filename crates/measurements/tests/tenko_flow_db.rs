@@ -4399,7 +4399,8 @@ async fn alcohol_failures_keep_the_measurement() {
 }
 
 /// 遠隔点呼の判定待ち (運行管理者を通話で呼んでいる間) は、運行管理者が出ないとき乗務員が取り消せる。
-/// 取り消すと中止の記録を書く。IT点呼 の判定待ちは今までどおり取り消せない (2026-11-01 ユーザー決定)
+/// 取り消すと記録を書く (2026-11-01 ユーザー決定)。IT点呼 の判定待ちは乗務員の鍵では取り消せない (運行管理者は下の
+/// it_judgment_pending_can_be_cancelled_by_manager)
 #[tokio::test]
 async fn remote_judgment_pending_can_be_cancelled_by_driver() {
     let app = app().await;
@@ -4437,6 +4438,130 @@ async fn remote_judgment_pending_can_be_cancelled_by_driver() {
     )
     .await;
     assert_eq!(got.status, 400);
+    assert_eq!(session_status(it).await, "judgment_pending");
+    assert!(records(it).await.is_empty());
+}
+
+/// IT点呼 の判定待ちは運行管理者 (席の鍵か管理者ログイン) なら取り消せる: 記録 1 件・取消のイベント 1 回 (メールあり)。
+/// 理由は空文字・NULL でも取消。取り消した点呼は判定待ちの一覧から消え、後から判定できない (400)。別テナントは 404。
+/// 取り消した遠隔点呼も一覧から消える。中止 (アルコール検知・日常点検異常) は一覧に残り、後から判定できる
+/// (Refs ippoan/alc-app#1340)
+#[tokio::test]
+async fn it_judgment_pending_can_be_cancelled_by_manager() {
+    let app = app().await;
+    let t = tenant().await;
+    let emp = employee(t, "取消 四郎").await;
+    let judge = manager(t, "manager").await;
+    let seat = [("X-Device-Role", "device-tenko-manager")];
+    let admin_h = admin_headers();
+    let u = |id: Uuid, step: &str| format!("/api/tenko/sessions/{id}/{step}");
+    let verdict =
+        || Some(json!({ "judgment": "ok", "judged_by_employee_id": judge, "method": "it" }));
+
+    // 載る側: 判定待ちのままの 1 件と、中止 2 件
+    let waiting = sess(t, emp, "normal", "IT点呼", "judgment_pending", &[]).await;
+    let detected = sess(
+        t,
+        emp,
+        "normal",
+        "IT点呼",
+        "cancelled",
+        &[("cancel_reason", "'アルコール検知'")],
+    )
+    .await;
+    let inspection = sess(
+        t,
+        emp,
+        "pre_operation",
+        "遠隔点呼",
+        "cancelled",
+        &[("cancel_reason", "'日常点検異常'")],
+    )
+    .await;
+    // 載らない側: 取り消した遠隔点呼
+    sess(
+        t,
+        emp,
+        "pre_operation",
+        "遠隔点呼",
+        "cancelled",
+        &[("cancel_reason", "'通話に出なかった'")],
+    )
+    .await;
+
+    for (h, reason) in [
+        (&seat[..], json!("通話に出なかった")),
+        (&admin_h[..], json!("通話に出なかった")),
+        (&seat[..], json!("")),
+        (&admin_h[..], Value::Null),
+    ] {
+        let it = sess(t, emp, "normal", "IT点呼", "judgment_pending", &[]).await;
+        let body = || Some(json!({ "reason": reason }));
+        // 別テナントの運行管理者には見えない
+        let other = tenant().await;
+        let got = send_h(&app, "POST", &u(it, "cancel"), other, h, body()).await;
+        assert_eq!(got.status, 404);
+        assert_eq!(session_status(it).await, "judgment_pending");
+
+        let got = send_h(&app, "POST", &u(it, "cancel"), t, h, body()).await;
+        assert_eq!(got.status, 200);
+        let s = got.json();
+        assert_eq!(
+            (s["status"].clone(), s["cancel_reason"].clone()),
+            (json!("cancelled"), reason.clone())
+        );
+        let recs = records(it).await;
+        assert_eq!(recs.len(), 1);
+        assert_eq!(
+            (recs[0].0.as_str(), recs[0].1.as_str()),
+            ("cancelled", "IT点呼")
+        );
+        assert_eq!(recs[0].2["cancel_reason"], reason);
+        let ev = events(&app);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].0, "tenko_cancelled");
+        assert_eq!(ev[0].1.get("mail"), None);
+        assert_eq!(ev[0].1["data"]["cancel_reason"], reason);
+
+        // 2 度目の取消・後からの判定は受けない (記録も知らせも増えない)
+        let again = send_h(&app, "POST", &u(it, "cancel"), t, h, body()).await;
+        assert_eq!(again.status, 400);
+        let judged = send_h(&app, "POST", &u(it, "judgment"), t, h, verdict()).await;
+        assert_eq!(judged.status, 400);
+        assert_eq!(records(it).await.len(), 1);
+        assert!(events(&app).is_empty());
+    }
+
+    let pending = send(
+        &app,
+        "GET",
+        "/api/tenko/sessions?judgment_pending=true",
+        t,
+        None,
+    )
+    .await
+    .json();
+    let mut ids: Vec<&str> = pending["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    ids.sort_unstable();
+    let mut want = [waiting, detected, inspection].map(|id| id.to_string());
+    want.sort_unstable();
+    assert_eq!(ids, want);
+    assert_eq!(pending["total"], 3);
+    // 絞らない一覧には取消も出る
+    let all = send(&app, "GET", "/api/tenko/sessions", t, None).await;
+    assert_eq!(all.json()["total"], 8);
+
+    // 中止への後からの判定は今までどおり
+    let got = send_h(&app, "POST", &u(detected, "judgment"), t, &seat, verdict()).await;
+    assert_eq!(
+        (got.status, got.json()["manager_judgment"].clone()),
+        (200, json!("ok"))
+    );
 }
 
 /// 運行管理者の点呼の一覧から送る取り消し・中断・再開 (運行管理者の鍵)。本番の席の鍵も開発用の席の鍵も、どの点呼方法

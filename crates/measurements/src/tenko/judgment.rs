@@ -9,6 +9,8 @@
 //!   ippoan/alc-app#315 のまま)、**そこで点呼の記録を書く** — `record_data` はセッションの JSON なので判定が hash に入る。
 //!   記録が書けなければ判定ごと 500 (判定待ちのまま残り、押し直せる)
 //! - **判定が記録に入ったセッション**: 409 `already_recorded` (記録は UPDATE できないので押し直せない)
+//! - **取り消した IT点呼** ([`is_withdrawn`]): 400 (判定は付かない。Refs ippoan/alc-app#1340)。検知などの中止と、取り消した
+//!   遠隔点呼は下の「それ以外」
 //! - **それ以外** (判定待ちを足す前に閉じた IT点呼の記録など): 今までどおり判定の列だけ書く (押し直し可。記録は先に
 //!   書かれていて判定を含まない — 記録の CSV はセッションを join して出す)
 //! - **判定は毎回、点呼の最新の記録に紐づく表 `tenko_record_judgments` に 1 行追記する** (alc-migrations 220。追記だけで
@@ -46,7 +48,7 @@ use super::flow::{
     Flow, JUDGMENT_PENDING, REMOTE,
 };
 use super::normal::TENKO_METHOD_IT;
-use super::record::{employee_name, write_record, TenkoSession, RETURNING_SESSION};
+use super::record::{employee_name, is_withdrawn, write_record, TenkoSession, RETURNING_SESSION};
 use crate::AppState;
 
 /// 確認の方法: 通話で確認 (IT点呼 の判定)
@@ -379,6 +381,10 @@ async fn judgment_handler(
                 // 確かめた運行管理者 (2026-12-02 ユーザー決定)。取り消し・中断・再開は範囲を絞らない (2026-12-14 ユーザー決定。flow.rs)
                 if cur.tenko_method != REMOTE && beyond_prod_manager(prod_manager, &cur) {
                     return Ok(StatusCode::FORBIDDEN.into());
+                }
+                // 取り消した IT点呼 に判定は付けない (検知などの中止には後から付ける)
+                if cur.tenko_method == TENKO_METHOD_IT && is_withdrawn(&cur) {
+                    return Ok(StatusCode::BAD_REQUEST.into());
                 }
                 let method = body.method.as_deref();
                 if !judgment_method_acceptable(&cur, method) {
