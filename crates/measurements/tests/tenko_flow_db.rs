@@ -4445,7 +4445,7 @@ async fn remote_judgment_pending_can_be_cancelled_by_driver() {
 /// IT点呼 の判定待ちは運行管理者 (席の鍵か管理者ログイン) なら取り消せる: 記録 1 件・取消のイベント 1 回 (メールあり)。
 /// 理由は空文字・NULL でも取消。取り消した点呼は判定待ちの一覧から消え、後から判定できない (400)。別テナントは 404。
 /// 取り消した遠隔点呼も一覧から消える。中止 (アルコール検知・日常点検異常) は一覧に残り、後から判定できる
-/// 予定から切り替わった対面点呼 (通常点呼) の判定待ちは運行管理者でも取り消せない (400)。(Refs ippoan/alc-app#1340)
+/// 予定から切り替わった対面点呼 (通常点呼) の判定待ちも同じ。(Refs ippoan/alc-app#1340)
 #[tokio::test]
 async fn it_judgment_pending_can_be_cancelled_by_manager() {
     let app = app().await;
@@ -4556,25 +4556,65 @@ async fn it_judgment_pending_can_be_cancelled_by_manager() {
     let all = send(&app, "GET", "/api/tenko/sessions", t, None).await;
     assert_eq!(all.json()["total"], 8);
 
-    // 予定から切り替わった対面点呼の判定待ちは、席の鍵でも管理者ログインでも取り消せない
-    let sch = schedule(t, emp, "pre_operation", Some("安全運転")).await;
-    let in_person = sess(
+    // 予定から切り替わった対面点呼も同じ: 乗務員の鍵は 400、運行管理者は取り消せて、後からの判定は 400・一覧から消える
+    for h in [&seat[..], &admin_h[..]] {
+        let sch = schedule(t, emp, "pre_operation", Some("安全運転")).await;
+        let in_person = sess(
+            t,
+            emp,
+            "pre_operation",
+            "通常点呼",
+            "judgment_pending",
+            &[("schedule_id", &format!("'{sch}'"))],
+        )
+        .await;
+        let body = || Some(json!({ "reason": "対面に来なかった" }));
+        let driver = send(&app, "POST", &u(in_person, "cancel"), t, body()).await;
+        assert_eq!(driver.status, 400);
+        assert_eq!(session_status(in_person).await, "judgment_pending");
+        assert!(records(in_person).await.is_empty());
+
+        let got = send_h(&app, "POST", &u(in_person, "cancel"), t, h, body()).await;
+        assert_eq!(
+            (got.status, got.json()["status"].clone()),
+            (200, json!("cancelled"))
+        );
+        let recs = records(in_person).await;
+        assert_eq!(recs.len(), 1);
+        assert_eq!(
+            (recs[0].0.as_str(), recs[0].1.as_str()),
+            ("cancelled", "通常点呼")
+        );
+        let ev = events(&app);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].0, "tenko_cancelled");
+        assert_eq!(ev[0].1.get("mail"), None);
+
+        let in_person_verdict = Some(
+            json!({ "judgment": "ok", "judged_by_employee_id": judge, "method": "in_person" }),
+        );
+        let judged = send_h(
+            &app,
+            "POST",
+            &u(in_person, "judgment"),
+            t,
+            h,
+            in_person_verdict,
+        )
+        .await;
+        assert_eq!(judged.status, 400);
+        assert_eq!(records(in_person).await.len(), 1);
+        assert!(events(&app).is_empty());
+    }
+    let after = send(
+        &app,
+        "GET",
+        "/api/tenko/sessions?judgment_pending=true",
         t,
-        emp,
-        "pre_operation",
-        "通常点呼",
-        "judgment_pending",
-        &[("schedule_id", &format!("'{sch}'"))],
+        None,
     )
     .await;
-    for h in [&seat[..], &admin_h[..]] {
-        let body = Some(json!({ "reason": "通話に出なかった" }));
-        let got = send_h(&app, "POST", &u(in_person, "cancel"), t, h, body).await;
-        assert_eq!(got.status, 400);
-        assert_eq!(session_status(in_person).await, "judgment_pending");
-    }
-    assert!(records(in_person).await.is_empty());
-    assert!(events(&app).is_empty());
+    assert_eq!(after.json()["total"], 3);
 
     // 中止への後からの判定は今までどおり
     let got = send_h(&app, "POST", &u(detected, "judgment"), t, &seat, verdict()).await;

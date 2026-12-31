@@ -9,7 +9,7 @@
 //!   ippoan/alc-app#315 のまま)、**そこで点呼の記録を書く** — `record_data` はセッションの JSON なので判定が hash に入る。
 //!   記録が書けなければ判定ごと 500 (判定待ちのまま残り、押し直せる)
 //! - **判定が記録に入ったセッション**: 409 `already_recorded` (記録は UPDATE できないので押し直せない)
-//! - **取り消した IT点呼** ([`is_withdrawn`]): 400 (判定は付かない。Refs ippoan/alc-app#1340)。検知などの中止と、取り消した
+//! - **取り消した IT点呼・切り替えた対面点呼** ([`is_withdrawn`]): 400 (判定は付かない。Refs ippoan/alc-app#1340)。検知などの中止と、取り消した
 //!   遠隔点呼は下の「それ以外」
 //! - **それ以外** (判定待ちを足す前に閉じた IT点呼の記録など): 今までどおり判定の列だけ書く (押し直し可。記録は先に
 //!   書かれていて判定を含まない — 記録の CSV はセッションを join して出す)
@@ -382,8 +382,9 @@ async fn judgment_handler(
                 if cur.tenko_method != REMOTE && beyond_prod_manager(prod_manager, &cur) {
                     return Ok(StatusCode::FORBIDDEN.into());
                 }
-                // 取り消した IT点呼 に判定は付けない (検知などの中止には後から付ける)
-                if cur.tenko_method == TENKO_METHOD_IT && is_withdrawn(&cur) {
+                let switched = is_in_person_switched(&cur.tenko_method, cur.schedule_id);
+                // 取り消した IT点呼・切り替えた対面点呼に判定は付けない (検知などの中止には後から付ける)
+                if (cur.tenko_method == TENKO_METHOD_IT || switched) && is_withdrawn(&cur) {
                     return Ok(StatusCode::BAD_REQUEST.into());
                 }
                 let method = body.method.as_deref();
@@ -392,7 +393,6 @@ async fn judgment_handler(
                 }
                 // 切り替えた対面点呼: 確認の方法は対面に決まり、車両と運行管理者の所属が別の営業所・グループ企業なら
                 // 遠隔点呼とみなす (未設定は同じ営業所として通常点呼のまま)
-                let switched = is_in_person_switched(&cur.tenko_method, cur.schedule_id);
                 let new_method = if switched
                     && office_scope(tx, tenant_id, &cur, body.judged_by_employee_id)
                         .await?
